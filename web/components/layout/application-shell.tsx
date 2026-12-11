@@ -1,8 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { Menu, PanelLeftClose, PanelLeftOpen, Plus, Wallet } from "lucide-react";
-import Link from "next/link";
+import { Menu, PanelLeftClose, PanelLeftOpen, Plus } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useRef, useState, useSyncExternalStore } from "react";
 import { ContextRail } from "@/components/layout/context-rail";
@@ -52,7 +51,7 @@ export function ApplicationShell({ children }: { children: ReactNode }) {
           <Menu size={22} aria-hidden="true" />
         </Button>
         <Brand />
-        <Link href="/wallet" className="mobile-wallet" aria-label="Wallet"><Wallet size={21} aria-hidden="true" /></Link>
+        <WalletTrigger className="mobile-wallet" compact />
       </div>
       <aside className="desktop-nav" aria-label="Kalki">
         <div className="desktop-brand">

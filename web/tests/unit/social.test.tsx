@@ -68,7 +68,7 @@ describe("social shell", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ status: "ok", service: "kalki-web" });
     expect(featureFlags).toMatchObject({
-      localComposer: true, walletAuth: false, publications: false, payments: false, spotTrading: false, predictions: false,
+      localComposer: true, walletAuth: true, publications: false, payments: false, spotTrading: false, predictions: false,
     });
   });
 });

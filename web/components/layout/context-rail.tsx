@@ -5,7 +5,8 @@ import type { LucideIcon } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { SearchLink } from "@/components/shared/search-field";
-import { publicTestnet } from "@/lib/features";
+import { networkLabel } from "@/lib/cardano/network";
+import { useKalkiWallet } from "@/components/wallet/wallet-provider";
 
 type ContextSection = { title: string; copy: string; icon: LucideIcon; href?: string };
 
@@ -21,6 +22,7 @@ const marketSection: ContextSection = {
 
 export function ContextRail() {
   const pathname = usePathname();
+  const { scope } = useKalkiWallet();
   const isFinance = ["/trade", "/perpetuals", "/predict", "/leaderboard", "/wallet"].includes(pathname);
   const sections = isFinance ? [marketSection, socialSections[2]] : socialSections;
 
@@ -45,7 +47,7 @@ export function ContextRail() {
       </div>
       <footer className="context-footer">
         <Radio size={15} aria-hidden="true" />
-        <div><span>{publicTestnet}</span><small>Planned public testnet</small></div>
+        <div><span>{networkLabel(scope)}</span><small>Configured network</small></div>
       </footer>
     </aside>
   );

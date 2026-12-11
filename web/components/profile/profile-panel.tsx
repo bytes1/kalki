@@ -39,7 +39,7 @@ export function ProfilePanel({ profile, content }: {
           )}
         </div>
         <h2>{profile?.displayName ?? "Your profile"}</h2>
-        {profile ? <p className="profile-handle">@{profile.handle}</p> : <p>Connect a wallet once sign-in is available to set up your profile.</p>}
+        {profile ? <p className="profile-handle">@{profile.handle}</p> : <p>Public profile setup will be available in a later release.</p>}
         {profile?.bio && <p className="profile-bio">{profile.bio}</p>}
         {profile && (
           <>

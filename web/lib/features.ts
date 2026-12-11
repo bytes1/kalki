@@ -4,7 +4,13 @@ export const featureFlags = {
   themes: true,
   publicPages: true,
   localComposer: true,
-  walletAuth: false,
+  walletConnect: true,
+  walletAuth: true,
+  authSessions: true,
+  walletBalance: true,
+  accountFoundation: true,
+  publicProfileCreation: false,
+  delegatedSessionKeys: false,
   publications: false,
   socialGraph: false,
   mediaUploads: false,
@@ -20,8 +26,6 @@ export const featureFlags = {
 } as const;
 
 export type Feature = keyof typeof featureFlags;
-
-export const publicTestnet = "Cardano Preprod";
 
 export const financeRoutes = {
   trade: {

@@ -417,6 +417,23 @@ button:disabled { cursor: not-allowed; }
 .action-row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
 .detail-panel .action-row { margin-top: .8rem; }
 .detail-panel .detail-note { margin-top: .4rem; }
+.wallet-details div { flex-wrap: wrap; gap: .3rem .75rem; }
+.wallet-details dd, .wallet-details dt { overflow-wrap: anywhere; }
+.wallet-details dd { max-width: 100%; min-width: 0; }
+.wallet-auth-controls { display: grid; gap: .6rem; margin-top: .8rem; }
+.wallet-auth-controls .action-row { margin-top: 0; }
+.wallet-sheet { width: min(100%, 430px); max-width: 430px; overflow-y: auto; }
+.wallet-sheet-body { display: grid; gap: .9rem; padding: 0 1rem 1.25rem; }
+.wallet-sheet-body > p { color: var(--muted-foreground); }
+.wallet-sheet-body > .badge-upcoming { justify-self: start; }
+.wallet-discovery { display: grid; gap: .5rem; }
+.wallet-discovery button { min-height: 42px; justify-content: flex-start; }
+.wallet-discovery button > svg:last-child { margin-left: auto; }
+.wallet-connected-summary { display: flex; align-items: center; gap: .65rem; }
+.wallet-connected-summary span { display: block; color: var(--muted-foreground); font-size: .76rem; }
+.wallet-warning, .wallet-notice { margin-top: .6rem; border: 1px solid var(--border); border-radius: var(--radius); padding: .6rem .75rem; }
+.detail-panel .wallet-warning, .wallet-warning { color: var(--pending); }
+.profile-account-notice { margin-inline: 1rem; margin-bottom: .8rem; color: var(--muted-foreground); }
 .preferences-list { border: 1px solid var(--border); border-radius: .62rem; }
 .preferences-list section { display: flex; align-items: center; gap: .62rem; min-width: 0; padding: .72rem .82rem; }
 .preferences-list section + section { border-top: 1px solid var(--border); }

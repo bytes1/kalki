@@ -2,6 +2,9 @@ import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
 import { ThemeProvider } from "@/components/providers/theme-provider";
 import { Toaster } from "@/components/ui/sonner";
+import { WalletConnectDialog } from "@/components/wallet/wallet-connect-dialog";
+import { WalletProvider } from "@/components/wallet/wallet-provider";
+import { configuredNetwork } from "@/lib/env/server";
 import "./globals.css";
 import "./kalki.css";
 
@@ -17,7 +20,13 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en" suppressHydrationWarning>
       <body className="antialiased">
-        <ThemeProvider>{children}<Toaster position="bottom-right" /></ThemeProvider>
+        <ThemeProvider>
+          <WalletProvider scope={configuredNetwork()}>
+            {children}
+            <WalletConnectDialog />
+          </WalletProvider>
+          <Toaster position="bottom-right" />
+        </ThemeProvider>
       </body>
     </html>
   );

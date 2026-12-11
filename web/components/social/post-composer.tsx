@@ -173,7 +173,7 @@ export function PostComposer() {
           <Button size="sm" disabled={!featureFlags.publications} aria-describedby="composer-status">Publish</Button>
         </div>
       </div>
-      <p id="composer-status" className="composer-status">Draft only. Publishing requires a connected account.</p>
+      <p id="composer-status" className="composer-status">Draft only. Publishing isn’t available yet.</p>
     </section>
   );
 }

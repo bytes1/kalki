@@ -41,7 +41,19 @@ Open `http://localhost:3000`. From `web/`, run `pnpm lint`, `pnpm typecheck`, an
 
 After a production build, run `pnpm test:e2e` for the route, viewport, and interaction checks. Set `KALKI_BROWSER_CHANNEL=chrome` in the test shell to use an existing Windows Chrome installation.
 
-The social shell starts without database credentials, a wallet extension, or a local devnet. Its planned public network is Cardano Preprod. Neon is the application database target for the next stage. The frontend does not require Docker or a local database.
+The social shell and `/api/health` start without a database connection, wallet extension, or local devnet. Wallet authentication uses Neon Lakebase Postgres, with Cardano Preprod as the default public testnet.
+
+### Neon and wallet sign-in
+
+In Neon, use a development database or branch for this checkout. Copy `web/.env.example` to the ignored `web/.env.local` and set `DATABASE_URL` to the pooled development connection and `DATABASE_URL_UNPOOLED` to its direct connection. `APP_ORIGIN` must exactly match the URL used in your browser. For Windows local development the default is `http://localhost:3000`.
+
+From `web/`, generate migrations with `pnpm db:generate`. Review the SQL before applying it with `pnpm db:migrate`. For database integration tests, use the direct URL of a separate Neon test branch as `TEST_DATABASE_URL_UNPOOLED` in the ignored `web/.env.test.local`, then run `pnpm test:integration`. The test suite applies migrations on that test branch and creates disposable test accounts. The application and migrations require no Docker or local PostgreSQL.
+
+In Kalki, choose a CIP-30 extension from **Connect wallet**. The wallet reports the network type, addresses, and balances. Use **Sign in to Kalki** to authorize a CIP-8 message with a supported stake key, or choose the payment-key option when available. A message signature requires no transaction or ADA fee. An extension may support payment-key signing while declining stake-key signing. Switching signing credentials can identify separate accounts.
+
+Kalki defaults to a five-minute browser-bound challenge and a seven-day absolute session. HTTPS uses `Secure`, host-only session cookies with `HttpOnly`, `SameSite=Lax`, and `Path=/`. Loopback HTTP supports local development. **Disconnect wallet** releases the current wallet in Kalki. **Sign out** revokes the authentication session. The public shell remains available if sign-in is unavailable.
+
+Preprod is the configured public scope. A Yaci instance can use its own `CARDANO_NETWORK=yaci:<instance>` scope. CIP-30 reports Mainnet or Testnet and cannot verify the exact network within Testnet. Verify the network in your wallet before connecting. This sign-in flow needs no Yaci server or blockchain RPC.
 
 ### Cardano scaffold in WSL
 

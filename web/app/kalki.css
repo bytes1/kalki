@@ -459,7 +459,7 @@ button:disabled { cursor: not-allowed; }
 .profile-summary { padding: 0 1.4rem .9rem; }
 .profile-controls { display: flex; position: relative; justify-content: space-between; align-items: flex-end; gap: .65rem; margin-top: -2.3rem; }
 .profile-avatar-large { width: 76px; height: 76px; border: 4px solid var(--surface); flex-shrink: 0; }
-.profile-summary h2 { margin: .55rem 0 .12rem; font-size: 1.16rem; font-weight: 780; letter-spacing: -.035em; }
+.profile-summary :is(h1, h2) { margin: .55rem 0 .12rem; font-size: 1.16rem; font-weight: 780; letter-spacing: -.035em; }
 .profile-summary p { color: var(--muted-foreground); line-height: 1.55; }
 .profile-bio { margin-top: .6rem; }
 .profile-metadata { display: flex; gap: .5rem .8rem; flex-wrap: wrap; margin-top: .5rem; }

@@ -21,6 +21,7 @@ export function ProfilePanel({ profile, content }: {
 }) {
   const website = profile?.website && URL.canParse(profile.website) ? new URL(profile.website) : null;
   const webLink = website && (website.protocol === "https:" || website.protocol === "http:") ? website : null;
+  const Heading = profile ? "h1" : "h2";
 
   return (
     <>
@@ -38,8 +39,8 @@ export function ProfilePanel({ profile, content }: {
             </div>
           )}
         </div>
-        <h2>{profile?.displayName ?? "Your profile"}</h2>
-        {profile ? <p className="profile-handle">@{profile.handle}</p> : <p>Public profile setup will be available in a later release.</p>}
+        <Heading>{profile?.displayName ?? "Your profile"}</Heading>
+        {profile ? <p className="profile-handle">@{profile.handle}</p> : <p>Sign in with your Cardano wallet to create a public profile.</p>}
         {profile?.bio && <p className="profile-bio">{profile.bio}</p>}
         {profile && (
           <>

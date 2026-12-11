@@ -1,13 +1,17 @@
 import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { loadEnvFile } from "node:process";
 import { eq, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDatabase } from "@/db";
-import { authChallenges, sessions, users, wallets } from "@/db/schema";
+import { authChallenges, delegations, sessions, socialEvents, socialOutbox, users, wallets } from "@/db/schema";
 import { digest, opaqueToken } from "@/lib/auth/challenge";
 import { createAuthService } from "@/lib/auth/service";
+import { registrationInput, walletDelegationMessage, type DelegationClaims } from "@/lib/social-signing/contracts";
+import { findPublicProfile, socialService } from "@/lib/social-signing/service";
 import { walletFixture, testAuthConfig } from "../fixtures/wallet";
+import { initialProfile, profileUpdate, socialKeyFixture } from "../fixtures/social";
 
 for (const path of [".env.local", ".env.test.local"]) {
   if (existsSync(path)) loadEnvFile(path);
@@ -38,6 +42,33 @@ describe.skipIf(!testUrl)("isolated Neon test branch", () => {
   async function attempt(wallet = walletFixture(), binding = opaqueToken()) {
     const challenge = await auth.createChallenge(wallet.address, binding);
     return { wallet, challenge, binding, input: { challengeId: challenge.id, ...wallet.proof(challenge.message) } };
+  }
+
+  async function account() {
+    const a = await attempt();
+    const signedIn = await auth.verify(a.input, a.binding);
+    const identity = await auth.lookup(signedIn.token);
+    if (!identity) throw new Error("Fixture sign-in did not create a session");
+    return { identity, wallet: a.wallet, token: signedIn.token };
+  }
+
+  async function profileAccount() {
+    const owner = await account();
+    const service = socialService(database.db, testAuthConfig);
+    const handle = "ada_" + randomUUID().replaceAll("-", "").slice(0, 16);
+    const profile = await service.register(owner.identity.userId, { ...initialProfile, handle });
+    return { ...owner, profile, service };
+  }
+
+  async function candidate(owner: Awaited<ReturnType<typeof profileAccount>>, deviceId = randomUUID(), replaces: string | null = null) {
+    const key = socialKeyFixture();
+    const { claims } = await owner.service.issue(owner.identity, { deviceId, label: "Fixture browser", publicKey: key.publicKey, replaces });
+    const proof = {
+      challengeId: claims.id,
+      ...owner.wallet.proof(walletDelegationMessage(claims)),
+      possession: key.possession(claims),
+    };
+    return { claims, key, proof, deviceId };
   }
 
   it("persists exactly one user across concurrent, independent sign-ins and stores hashed tokens", async () => {
@@ -118,5 +149,86 @@ describe.skipIf(!testUrl)("isolated Neon test branch", () => {
       select conname from pg_constraint where conname in ('wallets_identity_unique', 'sessions_wallet_owner_fk')
     `);
     expect(result.rows).toHaveLength(2);
+  });
+
+  it("awards an app-scoped username to one concurrent claimant and returns a safe public projection", async () => {
+    const [first, second] = await Promise.all([account(), account()]);
+    const service = socialService(database.db, testAuthConfig);
+    const handle = "race_" + randomUUID().replaceAll("-", "").slice(0, 16);
+    const outcomes = await Promise.allSettled([first, second].map(({ identity }, index) => service.register(
+      identity.userId, registrationInput.parse({ ...initialProfile, handle: index ? handle.toUpperCase() : handle }),
+    )));
+    const winners = outcomes.filter((outcome) => outcome.status === "fulfilled");
+    expect(winners).toHaveLength(1);
+    expect(outcomes.find((outcome) => outcome.status === "rejected")?.reason).toMatchObject({ code: "HANDLE_TAKEN" });
+    const found = await findPublicProfile(database.db, handle.toUpperCase());
+    expect(found).toEqual(winners[0].value);
+    expect(found).not.toHaveProperty("userId");
+    expect([first.identity.userId, second.identity.userId]).not.toContain(found?.id);
+  });
+
+  it("binds the challenge to one login, verifies both proofs and revokes old keys on rotation", async () => {
+    const owner = await profileAccount();
+    const next = await candidate(owner);
+    const otherLogin = await attempt(owner.wallet);
+    const otherToken = await auth.verify(otherLogin.input, otherLogin.binding);
+    const otherSession = (await auth.lookup(otherToken.token))!;
+    await expect(owner.service.complete(otherSession, next.proof)).rejects.toMatchObject({ code: "CHALLENGE_INVALID" });
+    await expect(owner.service.complete(owner.identity, { ...next.proof, possession: "00".repeat(64) }))
+      .rejects.toMatchObject({ code: "PROOF_INVALID" });
+    const attempts = await Promise.allSettled([
+      owner.service.complete(owner.identity, next.proof), owner.service.complete(owner.identity, next.proof),
+    ]);
+    expect(attempts.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    await expect(owner.service.complete(owner.identity, next.proof)).rejects.toMatchObject({ code: "CHALLENGE_INVALID" });
+
+    const [rotation, stale] = await Promise.all([
+      candidate(owner, next.deviceId, next.claims.id), candidate(owner, next.deviceId, next.claims.id),
+    ]);
+    const otherOwner = await profileAccount();
+    await expect(owner.service.revoke(otherOwner.identity.userId, next.claims.id)).rejects.toMatchObject({ code: "DEVICE_NOT_FOUND" });
+    await owner.service.complete(owner.identity, rotation.proof);
+    await expect(owner.service.complete(owner.identity, stale.proof)).rejects.toMatchObject({ code: "DEVICE_CHANGED" });
+    expect(await owner.service.listDevices(owner.identity.userId)).toMatchObject([{ id: rotation.claims.id, lastSequence: "0" }]);
+    expect(await owner.service.publicRevocation(next.claims.id)).toEqual({
+      delegationId: next.claims.id, actor: owner.profile.id, environment: testAuthConfig.scope, revokedAt: expect.any(String),
+    });
+    await expect(owner.service.ingest(owner.identity.userId, next.key.event(profileUpdate(next.claims))))
+      .rejects.toMatchObject({ code: "DEVICE_INACTIVE" });
+    await auth.logout(owner.token);
+    expect(await owner.service.listDevices(owner.identity.userId)).toHaveLength(1);
+  });
+
+  it("atomically applies only the next sequence and gives concurrent duplicates the same receipt", async () => {
+    const owner = await profileAccount();
+    const device = await candidate(owner);
+    await owner.service.complete(owner.identity, device.proof);
+    const submit = (seq: string, bio: string) => owner.service.ingest(
+      owner.identity.userId, device.key.event(profileUpdate(device.claims, seq, { ...initialProfile, bio })),
+    );
+    await expect(submit("2", "Skipped sequence")).rejects.toMatchObject({ code: "SEQUENCE_CONFLICT" });
+    const [first, retry] = await Promise.all([submit("1", "First update"), submit("1", "First update")]);
+    expect(first.eventId).toBe(retry.eventId);
+    expect(first.acceptedAt).toBe(retry.acceptedAt);
+    expect([first.duplicate, retry.duplicate]).toContain(false);
+    expect([first.duplicate, retry.duplicate]).toContain(true);
+    await expect(submit("1", "Different payload")).rejects.toMatchObject({ code: "SEQUENCE_CONFLICT" });
+    expect((await findPublicProfile(database.db, owner.profile.handle))?.bio).toBe("First update");
+    expect(await database.db.select().from(socialEvents).where(eq(socialEvents.delegationId, device.claims.id))).toHaveLength(1);
+    expect(await database.db.select().from(socialOutbox).where(eq(socialOutbox.eventId, first.eventId))).toHaveLength(1);
+
+    const now = Date.now();
+    const expired: DelegationClaims = {
+      ...device.claims, notBefore: new Date(now - 60_000).toISOString(), expiresAt: new Date(now - 30_000).toISOString(),
+    };
+    const expiredProof = owner.wallet.proof(walletDelegationMessage(expired));
+    await database.db.update(delegations).set({
+      claims: expired, expiresAt: new Date(expired.expiresAt), walletSignature: expiredProof.signature,
+      walletKey: expiredProof.key, possession: device.key.possession(expired),
+    }).where(eq(delegations.id, expired.id));
+    await expect(submit("2", "Expired")).rejects.toMatchObject({ code: "DEVICE_INACTIVE" });
+    await owner.service.revoke(owner.identity.userId, expired.id);
+    await expect(submit("1", "First update")).resolves.toMatchObject({ duplicate: true, eventId: first.eventId });
+    expect((await owner.service.ownProfile(owner.identity.userId))?.bio).toBe("First update");
   });
 });

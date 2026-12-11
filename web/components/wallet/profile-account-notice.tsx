@@ -8,7 +8,6 @@ export function ProfileAccountNotice() {
   return (
     <div className="wallet-notice profile-account-notice" role="status">
       {mismatch ? "The connected wallet differs from this account." : "Your Kalki account is signed in."}
-      {" "}Public profile setup is upcoming.
     </div>
   );
 }

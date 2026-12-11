@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { ProfilePanel } from "@/components/profile/profile-panel";
+import { ProfileSettings } from "@/components/profile/profile-settings";
 import { PageHeading } from "@/components/shared/page-heading";
 import { WalletTrigger } from "@/components/wallet/wallet-trigger";
 import { ProfileAccountNotice } from "@/components/wallet/profile-account-notice";
@@ -11,7 +11,7 @@ export default function Profile() {
     <>
       <PageHeading title="Profile"><WalletTrigger /></PageHeading>
       <ProfileAccountNotice />
-      <ProfilePanel />
+      <ProfileSettings />
     </>
   );
 }

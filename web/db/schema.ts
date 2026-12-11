@@ -1,9 +1,10 @@
 import { sql } from "drizzle-orm";
 import {
-  boolean, check, foreignKey, index, integer, pgEnum, pgTable, primaryKey,
+  bigint, boolean, check, foreignKey, index, integer, jsonb, pgEnum, pgTable, primaryKey,
   text, timestamp, unique, uniqueIndex, uuid,
 } from "drizzle-orm/pg-core";
 import type { NetworkScope } from "@/lib/cardano/network";
+import type { DelegationClaims } from "@/lib/social-signing/contracts";
 
 const time = (name: string) => timestamp(name, { withTimezone: true, precision: 3 });
 export const userStatus = pgEnum("user_status", ["active", "suspended", "disabled"]);
@@ -86,3 +87,68 @@ export const authRateLimits = pgTable("auth_rate_limits", {
   primaryKey({ columns: [t.key, t.windowStart] }),
   index("auth_rate_limits_expiry_idx").on(t.expiresAt),
 ]);
+
+export const profiles = pgTable("profiles", {
+  id: uuid().primaryKey().defaultRandom(),
+  userId: uuid("user_id").notNull().unique().references(() => users.id, { onDelete: "restrict" }),
+  handle: text().notNull().unique(),
+  displayName: text("display_name").notNull(),
+  bio: text().notNull(),
+  website: text().notNull(),
+  createdAt: time("created_at").notNull().defaultNow(),
+  updatedAt: time("updated_at").notNull().defaultNow(),
+}, (t) => [
+  check("profiles_normalized_handle", sql`${t.handle} COLLATE "C" ~ '^[a-z0-9][a-z0-9_]{1,22}[a-z0-9]$'`),
+]);
+
+export const delegationChallenges = pgTable("delegation_challenges", {
+  id: uuid().primaryKey(),
+  sessionId: uuid("session_id").notNull().references(() => sessions.id, { onDelete: "cascade" }),
+  profileId: uuid("profile_id").notNull().references(() => profiles.id, { onDelete: "cascade" }),
+  deviceId: uuid("device_id").notNull(),
+  label: text().notNull(),
+  claims: jsonb().$type<DelegationClaims>().notNull(),
+  expiresAt: time("expires_at").notNull(),
+  consumedAt: time("consumed_at"),
+}, (t) => [
+  index("delegation_challenges_expiry_idx").on(t.expiresAt),
+  index("delegation_challenges_session_idx").on(t.sessionId),
+]);
+
+export const delegations = pgTable("delegations", {
+  id: uuid().primaryKey(),
+  profileId: uuid("profile_id").notNull().references(() => profiles.id, { onDelete: "restrict" }),
+  deviceId: uuid("device_id").notNull(),
+  label: text().notNull(),
+  publicKey: text("public_key").notNull().unique(),
+  claims: jsonb().$type<DelegationClaims>().notNull(),
+  walletSignature: text("wallet_signature").notNull(),
+  walletKey: text("wallet_key").notNull(),
+  possession: text().notNull(),
+  expiresAt: time("expires_at").notNull(),
+  revokedAt: time("revoked_at"),
+  lastSequence: bigint("last_sequence", { mode: "bigint" }).notNull().default(sql`0`),
+}, (t) => [
+  uniqueIndex("delegations_current_device_unique").on(t.profileId, t.deviceId).where(sql`${t.revokedAt} is null`),
+  index("delegations_profile_idx").on(t.profileId),
+  check("delegations_key_format", sql`${t.publicKey} ~ '^[a-f0-9]{64}$'`),
+  check("delegations_last_sequence_nonnegative", sql`${t.lastSequence} >= 0`),
+]);
+
+export const socialEvents = pgTable("social_events", {
+  id: text().primaryKey(),
+  delegationId: uuid("delegation_id").notNull().references(() => delegations.id, { onDelete: "restrict" }),
+  sequence: bigint({ mode: "bigint" }).notNull(),
+  canonical: text().notNull(),
+  signature: text().notNull(),
+  acceptedAt: time("accepted_at").notNull(),
+}, (t) => [
+  unique("social_events_delegation_sequence_unique").on(t.delegationId, t.sequence),
+  check("social_events_sequence_positive", sql`${t.sequence} > 0`),
+  check("social_events_hash_format", sql`${t.id} ~ '^[a-f0-9]{64}$'`),
+]);
+
+export const socialOutbox = pgTable("social_outbox", {
+  eventId: text("event_id").primaryKey().references(() => socialEvents.id, { onDelete: "restrict" }),
+  createdAt: time("created_at").notNull(),
+});

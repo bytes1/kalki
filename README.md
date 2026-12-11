@@ -13,18 +13,39 @@ kalki/
 ├── devnet/                     # Yaci DevKit (TypeScript)
 ├── blueprint/                  # CIP-57 Plutus blueprint (drop or build plutus.json here)
 ├── spec/                       # Protocol specification (plain Markdown)
+├── web/                        # Next.js social shell (Windows pnpm)
 └── README.md
 ```
 
-## Quick Start
+## Cardano Quick Start in WSL
 
 ```bash
-just build    # Build all components (on-chain first, so the blueprint exists)
-just test     # Build the blueprint, then run every component's tests in order
+just build    # Build Aiken and MeshJS (on-chain first, so the blueprint exists)
+just test     # Build the blueprint, then run the Cardano component checks
 just clean    # Remove build artifacts
 ```
 
 ## Development
+
+### Kalki web app on Windows
+
+Run the standalone Next.js package with Windows Node.js and pnpm. In Windows Command Prompt:
+
+```cmd
+cd /d E:\frontend\kalki\web
+pnpm install
+pnpm dev
+```
+
+Open `http://localhost:3000`. From `web/`, run `pnpm lint`, `pnpm typecheck`, and `pnpm test` to verify the frontend. For a production run, use `pnpm build` followed by `pnpm start`.
+
+After a production build, run `pnpm test:e2e` for the route, viewport, and interaction checks. Set `KALKI_BROWSER_CHANNEL=chrome` in the test shell to use an existing Windows Chrome installation.
+
+The social shell starts without database credentials, a wallet extension, or a local devnet. Its planned public network is Cardano Preprod. Neon is the application database target for the next stage. The frontend does not require Docker or a local database.
+
+### Cardano scaffold in WSL
+
+Use WSL for the original Aiken, MeshJS, and native npm Yaci DevKit workflows below. The root `.env` remains the generated Cardano connection seam.
 
 `build`, `test`, and `clean` run from the top level. Some components also expose a long-running `dev` — a watch mode, a local devnet, or a REPL. Not every component has one (it's optional), so check with `just -f <dir>/Justfile --list` and run it directly, e.g. `just -f <dir>/Justfile dev`.
 

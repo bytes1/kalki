@@ -6,7 +6,7 @@ export default function Home() {
   return (
     <>
       <PageHeading title="Home" />
-      <HomeFeed composer={<PostComposer />} />
+      <HomeFeed composer={<PostComposer />} endpoint="feed" />
     </>
   );
 }

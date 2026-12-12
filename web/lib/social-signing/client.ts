@@ -2,26 +2,27 @@ import { encodedWalletProof, readWallet, walletFingerprint, type Cip30Wallet } f
 import { parseCardanoAddress } from "@/lib/cardano/address";
 import type { WalletSession } from "@/lib/auth/contracts";
 import {
-  delegationClaims, walletDelegationMessage, type AuthorizedDevice, type DelegationChallenge,
+  delegationClaims, profileUpdateScope, walletDelegationMessage, type AuthorizedDevice, type DelegationChallenge, type SocialScope,
 } from "./contracts";
 import { forgetDeviceKey, generateDeviceKey, proveDevicePossession, storeDeviceKey } from "./browser";
 
 export class SocialRequestFailure extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly code?: string) {
     super(message);
   }
 }
 
-export async function requestSocial<T>(endpoint: string, body?: object): Promise<T> {
+export async function requestSocial<T>(endpoint: string, body?: object, method?: "PUT" | "DELETE"): Promise<T> {
   const response = await fetch("/api/v1/" + endpoint, {
     cache: "no-store",
     credentials: "same-origin",
+    ...(method && { method }),
     ...(body && { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
   }).catch(() => null);
   if (!response) throw new SocialRequestFailure(0, "Kalki could not reach the profile service. Try again.");
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) {
-    throw new SocialRequestFailure(response.ok ? 0 : response.status, data?.error?.message ?? "Kalki could not complete this profile request.");
+    throw new SocialRequestFailure(response.ok ? 0 : response.status, data?.error?.message ?? "Kalki could not complete this request.", data?.error?.code);
   }
   return data as T;
 }
@@ -29,7 +30,7 @@ export async function requestSocial<T>(endpoint: string, body?: object): Promise
 export async function authorizeBrowserDevice(
   api: Cip30Wallet,
   session: WalletSession,
-  input: { actor: string; deviceId: string; label: string; replaces: string | null },
+  input: { actor: string; deviceId: string; label: string; replaces: string | null; scopes?: SocialScope[] },
 ) {
   const signer = parseCardanoAddress(session.verifiedAddress);
   const wallet = await readWallet(api);
@@ -39,12 +40,13 @@ export async function authorizeBrowserDevice(
   }
   const { publicKey, privateKey } = await generateDeviceKey();
   const { challenge } = await requestSocial<{ challenge: DelegationChallenge }>("delegations/challenge", {
-    deviceId: input.deviceId, label: input.label, publicKey, replaces: input.replaces,
+    deviceId: input.deviceId, label: input.label, publicKey, replaces: input.replaces, scopes: input.scopes,
   });
   const claims = delegationClaims.parse(challenge.claims);
   if (claims.actor !== input.actor || claims.address !== signer.address || claims.credentialHash !== signer.credentialHash ||
     claims.credentialType !== signer.kind || claims.environment !== session.networkScope || claims.origin !== location.origin ||
-    claims.publicKey !== publicKey || claims.replaces !== input.replaces) {
+    claims.publicKey !== publicKey || claims.replaces !== input.replaces ||
+    claims.scopes.join(",") !== (input.scopes ?? [profileUpdateScope]).join(",")) {
     throw new Error("The authorization request does not match this wallet and device.");
   }
 

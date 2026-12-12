@@ -8,16 +8,19 @@ import { draftKey, PostComposer } from "@/components/social/post-composer";
 import { featureFlags } from "@/lib/features";
 import type { Publication } from "@/lib/social";
 
+const profileFixture = {
+  id: "6e689c27-7c0f-4fb8-8e32-2724bda94a10",
+  handle: "preview",
+  displayName: "Preview fixture",
+  bio: "Profile component test",
+  website: "https://example.com",
+  joined: { label: "December 2026", dateTime: "2026-12-12" },
+};
 const preview: Publication = {
   id: "preview-fixture",
-  author: {
-    handle: "preview",
-    displayName: "Preview fixture",
-    bio: "Profile component test",
-    website: "https://example.com",
-    joined: { label: "December 2026", dateTime: "2026-12-12" },
-  },
-  published: { label: "December 12", dateTime: "2026-12-12" },
+  author: profileFixture,
+  createdAt: "2026-12-12T00:00:00.000Z", updatedAt: "2026-12-12T00:00:00.000Z",
+  parentId: null, rootId: null, depth: 0, version: 1, deleted: false, contentWarning: null, replies: 0, media: [],
   text: "A publication fixture for render verification.",
 };
 
@@ -31,14 +34,25 @@ describe("social shell", () => {
   it("renders ordinary publications and leaves deferred event kinds inactive", () => {
     render(<HomeFeed forYou={[{ kind: "publication", publication: preview }, { kind: "market", id: "unavailable" }]} />);
     expect(screen.getAllByRole("article")).toHaveLength(1);
-    expect(screen.getByText(preview.text)).toBeVisible();
+    expect(screen.getByText(preview.text!)).toBeVisible();
     expect(screen.getByRole("button", { name: "Like unavailable" })).toBeDisabled();
+  });
+
+  it("reveals warned text as text without creating elements from user markup", () => {
+    const text = "<img src=x onerror=alert(1)><script>alert(1)</script>";
+    const { container } = render(<HomeFeed forYou={[{
+      kind: "publication", publication: { ...preview, text, contentWarning: "Test warning" },
+    }]} />);
+    expect(screen.queryByText(text)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reveal publication" }));
+    expect(screen.getByText(text)).toBeVisible();
+    expect(container.querySelector("script, [onerror]")).toBeNull();
   });
 
   it("persists local draft text without enabling publication", () => {
     const { unmount } = render(<PostComposer />);
     fireEvent.change(screen.getByRole("textbox", { name: "Create a post" }), { target: { value: "Keep this draft" } });
-    expect(screen.getByText("15/500")).toBeVisible();
+    expect(screen.getByText("15/2000")).toBeVisible();
     expect(localStorage.getItem(draftKey)).toBe("Keep this draft");
     expect(screen.getByRole("button", { name: /^Publish$/ })).toBeDisabled();
     unmount();
@@ -48,7 +62,7 @@ describe("social shell", () => {
   });
 
   it("shows profile details without inventing follower data or enabling actions", () => {
-    render(<ProfilePanel profile={preview.author} />);
+    render(<ProfilePanel profile={profileFixture} />);
     expect(screen.getByRole("heading", { name: "Preview fixture" })).toBeVisible();
     expect(screen.getByRole("link", { name: "example.com" })).toHaveAttribute("href", "https://example.com/");
     expect(screen.queryByText("Followers")).not.toBeInTheDocument();
@@ -68,7 +82,7 @@ describe("social shell", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ status: "ok", service: "kalki-web" });
     expect(featureFlags).toMatchObject({
-      localComposer: true, walletAuth: true, publications: false, payments: false, spotTrading: false, predictions: false,
+      localComposer: true, walletAuth: true, publications: true, payments: false, spotTrading: false, predictions: false,
     });
   });
 });

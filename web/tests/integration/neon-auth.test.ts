@@ -5,13 +5,22 @@ import { eq, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDatabase } from "@/db";
-import { authChallenges, delegations, sessions, socialEvents, socialOutbox, users, wallets } from "@/db/schema";
+import {
+  authChallenges, delegations, media, publications, publicationMedia, publicationVersions, sessions, socialEvents, socialOutbox, users, wallets,
+} from "@/db/schema";
 import { digest, opaqueToken } from "@/lib/auth/challenge";
 import { createAuthService } from "@/lib/auth/service";
-import { registrationInput, walletDelegationMessage, type DelegationClaims } from "@/lib/social-signing/contracts";
+import { eventEnvelope, registrationInput, socialScopes, walletDelegationMessage, type DelegationClaims, type SocialScope } from "@/lib/social-signing/contracts";
 import { findPublicProfile, socialService } from "@/lib/social-signing/service";
+import { maxThreadDepth, type PublicationAction } from "@/lib/publications/contracts";
+import { decodeCursor } from "@/lib/publications/cursor";
+import { findPublication, profilePublications, publicationReplies, publicFeed } from "@/lib/publications/queries";
+import { expireAbandonedMedia } from "@/lib/media/service";
 import { walletFixture, testAuthConfig } from "../fixtures/wallet";
 import { initialProfile, profileUpdate, socialKeyFixture } from "../fixtures/social";
+import { exerciseActivityCursor, exerciseGraph, graphAccount, graphBody } from "../fixtures/graph";
+import { profileGraph } from "@/lib/social-graph/queries";
+import { setPreference } from "@/lib/social-graph/preferences";
 
 for (const path of [".env.local", ".env.test.local"]) {
   if (existsSync(path)) loadEnvFile(path);
@@ -39,6 +48,43 @@ describe.skipIf(!testUrl)("isolated Neon test branch", () => {
 
   afterAll(async () => { await database?.pool.end(); });
 
+  it("persists engagement, quote history, private preferences and chronological following activity", async () => {
+    await exerciseGraph(database.db);
+  }, 180_000);
+
+  it("paginates following activity through same-time publication and repost IDs without duplicates", async () => {
+    await exerciseActivityCursor(database.db);
+  }, 90_000);
+
+  it("serializes concurrent edge mutations across devices and a block across accounts", async () => {
+    const [reader, author] = await Promise.all([graphAccount(database.db), graphAccount(database.db)]);
+    const [first, second, writer] = await Promise.all([reader.authorize(), reader.authorize(), author.authorize()]);
+    const publicationId = randomUUID();
+    const payload = { publicationId };
+    await writer.send("publication.create", { ...graphBody, publicationId });
+    for (const [type, target] of [
+      ["reaction.like", payload], ["follow.create", { targetProfileId: author.profile.id }], ["repost.create", payload],
+    ] as const) {
+      const results = await Promise.all([first.send(type, target), second.send(type, target)]);
+      expect(results.map(({ changed }) => changed).sort()).toEqual([false, true]);
+    }
+    expect((await findPublication(database.db, publicationId))?.engagement).toMatchObject({ likes: 1, reposts: 1 });
+    expect(await profileGraph(database.db, author.profile.id, null)).toMatchObject({ followers: 1 });
+    const quote = { ...graphBody, publicationId: randomUUID(), quotedPublicationId: publicationId };
+    const [result, block] = await Promise.allSettled([
+      first.send("publication.quote", quote), setPreference(database.db, author.profile.id, "blocks", reader.profile.id, true),
+    ]);
+    expect(block.status).toBe("fulfilled");
+    if (result.status === "rejected") expect(result.reason).toMatchObject({ code: "INTERACTION_UNAVAILABLE" });
+    await expect(first.send("publication.quote", { ...quote, publicationId: randomUUID() }))
+      .rejects.toMatchObject({ code: "INTERACTION_UNAVAILABLE" });
+    await second.send("reaction.unlike", payload);
+    await second.send("repost.delete", payload);
+    await second.send("follow.delete", { targetProfileId: author.profile.id });
+    expect((await findPublication(database.db, publicationId))?.engagement).toMatchObject({ likes: 0, reposts: 0 });
+    expect(await profileGraph(database.db, author.profile.id, null)).toMatchObject({ followers: 0 });
+  }, 90_000);
+
   async function attempt(wallet = walletFixture(), binding = opaqueToken()) {
     const challenge = await auth.createChallenge(wallet.address, binding);
     return { wallet, challenge, binding, input: { challengeId: challenge.id, ...wallet.proof(challenge.message) } };
@@ -60,15 +106,31 @@ describe.skipIf(!testUrl)("isolated Neon test branch", () => {
     return { ...owner, profile, service };
   }
 
-  async function candidate(owner: Awaited<ReturnType<typeof profileAccount>>, deviceId = randomUUID(), replaces: string | null = null) {
+  async function candidate(owner: Awaited<ReturnType<typeof profileAccount>>, deviceId = randomUUID(),
+    replaces: string | null = null, scopes?: SocialScope[]) {
     const key = socialKeyFixture();
-    const { claims } = await owner.service.issue(owner.identity, { deviceId, label: "Fixture browser", publicKey: key.publicKey, replaces });
+    const { claims } = await owner.service.issue(owner.identity, { deviceId, label: "Fixture browser", publicKey: key.publicKey, replaces, scopes });
     const proof = {
       challengeId: claims.id,
       ...owner.wallet.proof(walletDelegationMessage(claims)),
       possession: key.possession(claims),
     };
     return { claims, key, proof, deviceId };
+  }
+
+  async function publishingDevice(owner: Awaited<ReturnType<typeof profileAccount>>) {
+    const device = await candidate(owner, randomUUID(), null, [...socialScopes]);
+    await owner.service.complete(owner.identity, device.proof);
+    return device;
+  }
+
+  const postBody = { content: "Integration publication", contentWarning: null, attachments: [] };
+  function publicationEvent(device: Awaited<ReturnType<typeof candidate>>, seq: number, type: PublicationAction, payload: object) {
+    const { claims, key } = device;
+    return key.event(eventEnvelope.parse({
+      version: 1, domain: "kalki.social.v1", environment: claims.environment, actor: claims.actor,
+      delegationId: claims.id, seq: String(seq), type, payload, clientCreatedAt: "2026-12-12T00:00:00.000Z",
+    }));
   }
 
   it("persists exactly one user across concurrent, independent sign-ins and stores hashed tokens", async () => {
@@ -230,5 +292,167 @@ describe.skipIf(!testUrl)("isolated Neon test branch", () => {
     await owner.service.revoke(owner.identity.userId, expired.id);
     await expect(submit("1", "First update")).resolves.toMatchObject({ duplicate: true, eventId: first.eventId });
     expect((await owner.service.ownProfile(owner.identity.userId))?.bio).toBe("First update");
+  });
+
+  it("requires upgraded grants, atomically deduplicates publications, and rolls back invalid projections", async () => {
+    const owner = await profileAccount();
+    const old = await candidate(owner);
+    await owner.service.complete(owner.identity, old.proof);
+    const publicationId = randomUUID();
+    const body = { ...postBody, publicationId };
+    const user = owner.identity.userId;
+    await expect(owner.service.ingest(user, publicationEvent(old, 1, "publication.create", body)))
+      .rejects.toMatchObject({ code: "EVENT_UNAUTHORIZED" });
+    const next = await candidate(owner, old.deviceId, old.claims.id, [...socialScopes]);
+    await owner.service.complete(owner.identity, next.proof);
+    const bad = publicationEvent(next, 1, "reply.create", { ...body, parentPublicationId: publicationId });
+    await expect(owner.service.ingest(user, bad)).rejects.toMatchObject({ code: "INVALID_THREAD" });
+    await expect(owner.service.ingest(user, publicationEvent(next, 1, "reply.create", { ...body, parentPublicationId: randomUUID() })))
+      .rejects.toMatchObject({ code: "PARENT_UNAVAILABLE" });
+    expect(await findPublication(database.db, publicationId)).toBeNull();
+    expect(await database.db.select().from(socialEvents).where(eq(socialEvents.delegationId, next.claims.id))).toHaveLength(0);
+    const valid = publicationEvent(next, 1, "publication.create", body);
+    const [first, retry] = await Promise.all([owner.service.ingest(user, valid), owner.service.ingest(user, valid)]);
+    expect(first.eventId).toBe(retry.eventId);
+    expect([first.duplicate, retry.duplicate].filter(Boolean)).toHaveLength(1);
+    expect(await database.db.select().from(publicationVersions).where(eq(publicationVersions.publicationId, publicationId))).toHaveLength(1);
+    expect(await database.db.select().from(socialOutbox).where(eq(socialOutbox.eventId, first.eventId))).toHaveLength(1);
+    await expect(owner.service.ingest(user, publicationEvent(next, 2, "publication.create", body)))
+      .rejects.toMatchObject({ code: "PUBLICATION_EXISTS" });
+  });
+
+  it("rejects other owners and stale edits, retaining each signed version and a neutral tombstone", async () => {
+    const [owner, other] = await Promise.all([profileAccount(), profileAccount()]);
+    const [first, second, stranger] = await Promise.all([publishingDevice(owner), publishingDevice(owner), publishingDevice(other)]);
+    const publicationId = randomUUID();
+    const user = owner.identity.userId;
+    await owner.service.ingest(user, publicationEvent(first, 1, "publication.create", { ...postBody, publicationId }));
+    const update = { ...postBody, publicationId, expectedVersion: 1, content: "Edited" };
+    await expect(other.service.ingest(other.identity.userId, publicationEvent(stranger, 1, "publication.edit", update)))
+      .rejects.toMatchObject({ code: "PUBLICATION_NOT_FOUND" });
+    const race = await Promise.allSettled([
+      owner.service.ingest(user, publicationEvent(first, 2, "publication.edit", update)),
+      owner.service.ingest(user, publicationEvent(second, 1, "publication.edit", { ...update, content: "Concurrent edit" })),
+    ]);
+    expect(race.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    expect(race.find((result) => result.status === "rejected")?.reason).toMatchObject({ code: "VERSION_CONFLICT" });
+    const replyId = randomUUID();
+    await other.service.ingest(other.identity.userId, publicationEvent(stranger, 1, "reply.create", {
+      ...postBody, publicationId: replyId, parentPublicationId: publicationId,
+    }));
+    const inUse = race[0].status === "fulfilled" ? first : second;
+    const sequence = inUse === first ? 3 : 2;
+    const removePayload = { publicationId, expectedVersion: 2 };
+    await expect(other.service.ingest(other.identity.userId, publicationEvent(stranger, 2, "publication.delete", removePayload)))
+      .rejects.toMatchObject({ code: "PUBLICATION_NOT_FOUND" });
+    await owner.service.ingest(user, publicationEvent(inUse, sequence, "publication.delete", removePayload));
+    await expect(owner.service.ingest(user, publicationEvent(inUse, sequence + 1, "publication.edit", update)))
+      .rejects.toMatchObject({ code: "PUBLICATION_DELETED" });
+    await expect(owner.service.ingest(user, publicationEvent(inUse, sequence + 1, "publication.delete", removePayload)))
+      .rejects.toMatchObject({ code: "PUBLICATION_DELETED" });
+    expect(await findPublication(database.db, publicationId)).toMatchObject({ deleted: true, text: null, media: [], replies: 1 });
+    expect((await publicationReplies(database.db, publicationId, null))?.items[0]).toMatchObject({ id: replyId, rootId: publicationId });
+    expect((await profilePublications(database.db, owner.profile.id, "posts", null)).items).toEqual([]);
+    expect(await database.db.select().from(publicationVersions).where(eq(publicationVersions.publicationId, publicationId))).toHaveLength(3);
+    await expect(other.service.ingest(other.identity.userId, publicationEvent(stranger, 2, "reply.create", {
+      ...postBody, publicationId: randomUUID(), parentPublicationId: publicationId,
+    }))).rejects.toMatchObject({ code: "PARENT_UNAVAILABLE" });
+  }, 60_000);
+
+  it("derives roots, bounds nesting, excludes restricted parents and paginates deterministically", async () => {
+    const owner = await profileAccount();
+    const device = await publishingDevice(owner);
+    const user = owner.identity.userId;
+    const rootId = randomUUID();
+    await owner.service.ingest(user, publicationEvent(device, 1, "publication.create", { ...postBody, publicationId: rootId }));
+    let parentId = rootId;
+    for (let depth = 1; depth <= maxThreadDepth; depth++) {
+      const id = randomUUID();
+      await owner.service.ingest(user, publicationEvent(device, depth + 1, "reply.create", { ...postBody, publicationId: id, parentPublicationId: parentId }));
+      parentId = id;
+    }
+    expect(await findPublication(database.db, parentId)).toMatchObject({ rootId, depth: maxThreadDepth });
+    const nextSeq = maxThreadDepth + 2;
+    await expect(owner.service.ingest(user, publicationEvent(device, nextSeq, "reply.create", {
+      ...postBody, publicationId: randomUUID(), parentPublicationId: parentId,
+    }))).rejects.toMatchObject({ code: "THREAD_DEPTH" });
+    await database.db.update(publications).set({ visibility: "restricted" }).where(eq(publications.id, rootId));
+    expect(await findPublication(database.db, rootId)).toBeNull();
+    await expect(owner.service.ingest(user, publicationEvent(device, nextSeq, "reply.create", {
+      ...postBody, publicationId: randomUUID(), parentPublicationId: rootId,
+    }))).rejects.toMatchObject({ code: "PARENT_UNAVAILABLE" });
+    await database.db.update(publications).set({ visibility: "public" }).where(eq(publications.id, rootId));
+    const inserted = [];
+    for (let n = 0; n < 21; n++) {
+      const publicationId = randomUUID();
+      inserted.push(publicationId);
+      await owner.service.ingest(user, publicationEvent(device, nextSeq + n, "reply.create", { ...postBody, publicationId, parentPublicationId: rootId }));
+    }
+    const first = (await publicationReplies(database.db, rootId, null))!;
+    expect(first.items).toHaveLength(20);
+    const more = await publicationReplies(database.db, rootId, decodeCursor(first.nextCursor));
+    const ids = [...first.items, ...more!.items].map(({ id }) => id);
+    expect(new Set(ids).size).toBe(22);
+    expect(ids).toEqual(expect.arrayContaining(inserted));
+  }, 120_000);
+
+  it("binds images to their owner and historical version and expires abandoned uploads without dropping references", async () => {
+    const [owner, other] = await Promise.all([profileAccount(), profileAccount()]);
+    const device = await publishingDevice(owner);
+    const user = owner.identity.userId;
+    const cid = "bafkreicvhjv5mipe2mk4uiq77tg5ykl7qevnj43ubonhtfj5jcseflxvsm";
+    const values = {
+      cid, provider: "pinata", providerFileId: "fixture-" + randomUUID(), contentType: "image/webp", sizeBytes: 112,
+      width: 2, height: 2, contentSha256: "a".repeat(64), status: "ready" as const,
+      verifiedAt: new Date(), expiresAt: new Date(Date.now() + 300_000),
+    };
+    const [otherImage, own, abandoned] = await database.db.insert(media).values([
+      { ...values, ownerUserId: other.identity.userId },
+      { ...values, ownerUserId: user },
+      { ...values, ownerUserId: user, expiresAt: new Date(Date.now() - 1_000) },
+    ]).returning();
+    const publicationId = randomUUID();
+    const payload = (mediaId: string) => ({
+      content: "", attachments: [{ mediaId, cid, position: 0, altText: "Fixture image" }], contentWarning: "Image warning", publicationId,
+    });
+    for (const denied of [otherImage, abandoned]) {
+      await expect(owner.service.ingest(user, publicationEvent(device, 1, "publication.create", payload(denied.id))))
+        .rejects.toMatchObject({ code: "MEDIA_UNAVAILABLE" });
+    }
+    await owner.service.ingest(user, publicationEvent(device, 1, "publication.create", payload(own.id)));
+    expect(await findPublication(database.db, publicationId)).toMatchObject({
+      contentWarning: "Image warning", media: [{ mediaId: own.id, width: 2, height: 2 }],
+    });
+    expect((await profilePublications(database.db, owner.profile.id, "media", null)).items[0].id).toBe(publicationId);
+    await owner.service.ingest(user, publicationEvent(device, 2, "publication.edit", { ...postBody, publicationId, expectedVersion: 1 }));
+    await database.db.update(media).set({ expiresAt: new Date(Date.now() - 1_000) }).where(eq(media.id, own.id));
+    await expireAbandonedMedia(database.db, user);
+    await expireAbandonedMedia(database.db, user);
+    expect((await database.db.select().from(media).where(eq(media.id, abandoned.id)))[0].status).toBe("expired");
+    expect((await database.db.select().from(media).where(eq(media.id, own.id)))[0].status).toBe("ready");
+    expect(await database.db.select().from(publicationMedia).where(eq(publicationMedia.publicationId, publicationId))).toHaveLength(1);
+  }, 60_000);
+
+  it("serializes revocation with ingestion and rejects new backdated events", async () => {
+    const owner = await profileAccount();
+    const device = await publishingDevice(owner);
+    const user = owner.identity.userId;
+    const id = randomUUID();
+    const signed = publicationEvent(device, 1, "publication.create", { ...postBody, publicationId: id });
+    const [accept, revoke] = await Promise.allSettled([owner.service.ingest(user, signed), owner.service.revoke(user, device.claims.id)]);
+    expect(revoke.status).toBe("fulfilled");
+    if (accept.status === "fulfilled") {
+      expect(await findPublication(database.db, id)).toMatchObject({ id });
+      await expect(owner.service.ingest(user, signed)).resolves.toMatchObject({ duplicate: true });
+    } else {
+      expect(accept.reason).toMatchObject({ code: "DEVICE_INACTIVE" });
+      expect(await findPublication(database.db, id)).toBeNull();
+    }
+    const sequence = accept.status === "fulfilled" ? 2 : 1;
+    await expect(owner.service.ingest(user, publicationEvent(device, sequence, "publication.create", {
+      ...postBody, publicationId: randomUUID(),
+    }))).rejects.toMatchObject({ code: "DEVICE_INACTIVE" });
+    const feed = await publicFeed(database.db, null);
+    expect(feed.items.length).toBeLessThanOrEqual(20);
   });
 });

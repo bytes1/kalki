@@ -14,7 +14,7 @@ export default async function PublicProfile({ params }: { params: Promise<{ hand
   const { displayName, bio, website, createdAt } = profile;
 
   return (
-    <ProfilePanel profile={{
+    <ProfilePanel showPublications profileId={profile.id} profile={{
       handle: profile.handle, displayName, bio, website,
       joined: { label: joined.format(new Date(createdAt)), dateTime: createdAt },
     }} />

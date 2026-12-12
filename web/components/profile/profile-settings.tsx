@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useKalkiWallet } from "@/components/wallet/wallet-provider";
+import { usePublicationAccount } from "@/components/social/publication-account";
 import type { WalletSession } from "@/lib/auth/contracts";
 import { browserDeviceId, forgetDeviceKey, readDeviceKey, signSocialEvent } from "@/lib/social-signing/browser";
 import { authorizeBrowserDevice, requestSocial, SocialRequestFailure } from "@/lib/social-signing/client";
@@ -78,7 +79,7 @@ function ManageProfile({ profile, session, onSave }: {
   const [busy, setBusy] = useState(false);
   const pending = useRef<{ fields: string; event: SignedEvent } | null>(null);
   const current = remote.find((device) => device.deviceId === state?.id);
-  const usable = current?.active && state?.local.has(current.id);
+  const usable = current?.active && current.scopes.includes(profileUpdateScope) && state?.local.has(current.id);
   const connected = wallet.mismatch ? null : wallet.connection;
 
   async function refreshDevices() {
@@ -134,6 +135,7 @@ function ManageProfile({ profile, session, onSave }: {
       try {
         await authorizeBrowserDevice(connected.api, session, {
           actor: profile.id, deviceId: state.id, label, replaces: current?.id ?? null,
+          scopes: current ? [profileUpdateScope, ...current.scopes.filter((scope) => scope !== profileUpdateScope)] : undefined,
         });
         setMessage(current ? "Device key rotated." : "This browser is authorized.");
       } finally {
@@ -156,7 +158,7 @@ function ManageProfile({ profile, session, onSave }: {
         pending.current = null;
         const { devices } = await requestSocial<{ devices: AuthorizedDevice[] }>("delegations");
         const fresh = await inspectBrowserDevice(profile.id, devices);
-        const device = devices.find((item) => item.deviceId === fresh.id && fresh.local.has(item.id));
+        const device = devices.find((item) => item.deviceId === fresh.id && item.scopes.includes(profileUpdateScope) && fresh.local.has(item.id));
         const key = device && await readDeviceKey(device.id);
         if (!device?.active || !key) {
           await refreshDevices();
@@ -206,7 +208,7 @@ function ManageProfile({ profile, session, onSave }: {
         </section>
         <section className="detail-panel" aria-labelledby="device-settings">
           <h2 id="device-settings">Authorized devices</h2>
-          <p>Each key can sign profile updates for seven days. Signing out ends your web session. Use Revoke to end a device authorization.</p>
+          <p>Device keys last seven days. Signing out ends your web session. Use Revoke to end a device authorization.</p>
           {storageError && <p className="wallet-notice" role="status">{storageError}</p>}
           {!connected && (
             <Button variant="outline" onClick={(event) => wallet.showWallet(event.currentTarget)} disabled={busy}>
@@ -226,6 +228,7 @@ function ManageProfile({ profile, session, onSave }: {
                 <li key={device.id}>
                   <div><strong>{device.label}</strong>{state?.id === device.deviceId && device.label !== "This browser" && <span className="detail-note"> · This browser</span>}
                     <p className="detail-note">{device.active ? "Expires" : "Expired"} <time dateTime={device.expiresAt}>{dateFormat.format(new Date(device.expiresAt))}</time></p>
+                    <p className="detail-note">{device.scopes.join(", ")}</p>
                   </div>
                   <Button size="sm" variant="outline" disabled={busy} aria-label={"Revoke " + device.label} onClick={() => revoke(device)}>Revoke</Button>
                 </li>
@@ -241,6 +244,7 @@ function ManageProfile({ profile, session, onSave }: {
 }
 
 function SignedInProfile({ session }: { session: WalletSession }) {
+  const { changed } = usePublicationAccount();
   const [profile, setProfile] = useState<PublicProfile | null | undefined>(undefined);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -264,6 +268,7 @@ function SignedInProfile({ session }: { session: WalletSession }) {
     try {
       const { profile } = await requestSocial<{ profile: PublicProfile }>("me/profile", parsed.data);
       setProfile(profile);
+      changed();
     } catch (problem) {
       setError(getMessage(problem));
       await loadProfile().then((existing) => { if (existing) setProfile(existing); }).catch(() => {});

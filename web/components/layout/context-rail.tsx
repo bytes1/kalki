@@ -7,12 +7,13 @@ import { usePathname } from "next/navigation";
 import { SearchLink } from "@/components/shared/search-field";
 import { networkLabel } from "@/lib/cardano/network";
 import { useKalkiWallet } from "@/components/wallet/wallet-provider";
+import { RecentProfiles } from "@/components/social/recent-profiles";
 
 type ContextSection = { title: string; copy: string; icon: LucideIcon; href?: string };
 
 const socialSections: ContextSection[] = [
   { title: "Trending discussions", copy: "Popular topics will appear here as public conversations grow.", icon: Hash },
-  { title: "Suggested profiles", copy: "Profile suggestions will appear when public profiles are available.", icon: UserRoundPlus },
+  { title: "Recent profiles", copy: "", icon: UserRoundPlus },
   { title: "Discover communities", copy: "Find groups by interest when communities open.", icon: UsersRound, href: "/communities" },
 ];
 
@@ -41,7 +42,7 @@ export function ContextRail() {
                 </Link>
               )}
             </div>
-            <p>{copy}</p>
+            {title === "Recent profiles" ? <RecentProfiles /> : <p>{copy}</p>}
           </section>
         ))}
       </div>

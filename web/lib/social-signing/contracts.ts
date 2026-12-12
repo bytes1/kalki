@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { isNetworkScope, type NetworkScope } from "@/lib/cardano/network";
 import { canonicalJson } from "./canonical";
+import { publicId, safeText } from "./validation";
+import { createPublication, createReply, editPublication, deletePublication, publicationScopes, quotePublication } from "@/lib/publications/contracts";
+import { edgeActions, graphScopes, followTarget, publicationTarget } from "@/lib/social-graph/contracts";
+export { publicId } from "./validation";
 
 const reserved = new Set([
   "admin", "administrator", "api", "app", "assets", "auth", "billing", "bookmarks",
@@ -26,7 +30,6 @@ function protectedIdentity(value: string) {
     /^(?:official|support|admin|moderator|security)(?:team|help|desk|staff|[0-9]+)$/.test(compact);
 }
 
-const safeText = (value: string) => value.isWellFormed() && !/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\p{Cf}]/u.test(value);
 export const handleFormat = z.string().regex(/^[a-z0-9][a-z0-9_]{1,22}[a-z0-9]$/, "Use 3–24 letters, digits or interior underscores.");
 export function normalizeHandle(value: string) {
   return /^[A-Za-z0-9_]+$/.test(value) ? value.toLowerCase() : value;
@@ -52,7 +55,6 @@ export const registrationInput = profileFields.extend({
 export type ProfileFields = z.infer<typeof profileFields>;
 export type PublicProfile = ProfileFields & { id: string; handle: string; createdAt: string; updatedAt: string };
 
-export const publicId = z.uuid().regex(/^[0-9a-f-]+$/);
 const publicKey = z.string().regex(/^[0-9a-f]{64}$/);
 const signature = z.string().regex(/^[0-9a-f]{128}$/);
 const network = z.custom<NetworkScope>((value) => typeof value === "string" && isNetworkScope(value));
@@ -65,6 +67,12 @@ const sequence = z.string().regex(/^[1-9][0-9]{0,18}$/).refine((value) =>
 
 export const profileUpdateScope = "profile.update";
 export const socialVersion = 1;
+export const publishingScopes = [profileUpdateScope, ...publicationScopes] as const;
+export const socialScopes = [...publishingScopes, ...graphScopes] as const;
+export const permission = z.enum(socialScopes);
+export type SocialScope = z.infer<typeof permission>;
+const permissions = z.array(permission).min(1).max(socialScopes.length)
+  .refine((scopes) => new Set(scopes).size === scopes.length);
 
 export const delegationClaims = z.strictObject({
   version: z.literal(socialVersion),
@@ -77,7 +85,7 @@ export const delegationClaims = z.strictObject({
   credentialType: z.enum(["payment", "stake"]),
   credentialHash: z.string().regex(/^[0-9a-f]{56}$/),
   publicKey,
-  scopes: z.tuple([z.literal(profileUpdateScope)]),
+  scopes: permissions,
   notBefore: date,
   expiresAt: date,
   replaces: publicId.nullable(),
@@ -88,6 +96,7 @@ export const issueDelegationInput = z.strictObject({
   label: z.string().trim().min(1).max(60).refine((value) => safeText(value) && !/[\r\n\t]/.test(value)),
   publicKey,
   replaces: publicId.nullable(),
+  scopes: permissions.optional(),
 });
 
 const hexProof = (max: number) => z.string().max(max).regex(/^(?:[a-f0-9]{2})+$/i);
@@ -109,36 +118,49 @@ export type AuthorizedDevice = {
   deviceId: string;
   label: string;
   publicKey: string;
-  scopes: [typeof profileUpdateScope];
+  scopes: SocialScope[];
   expiresAt: string;
   revokedAt: string | null;
   active: boolean;
   lastSequence: string;
 };
 
-export const eventEnvelope = z.strictObject({
+const eventHeader = {
   version: z.literal(socialVersion),
   domain: z.literal("kalki.social.v1"),
   environment: network,
   actor: publicId,
   delegationId: publicId,
   seq: sequence,
-  type: z.literal(profileUpdateScope),
-  payload: profileFields,
   clientCreatedAt: date,
-});
+};
 
+export const eventEnvelope = z.discriminatedUnion("type", [
+  z.strictObject({ ...eventHeader, type: z.literal(profileUpdateScope), payload: profileFields }),
+  z.strictObject({ ...eventHeader, type: z.literal("publication.create"), payload: createPublication }),
+  z.strictObject({ ...eventHeader, type: z.literal("publication.edit"), payload: editPublication }),
+  z.strictObject({ ...eventHeader, type: z.literal("publication.delete"), payload: deletePublication }),
+  z.strictObject({ ...eventHeader, type: z.literal("reply.create"), payload: createReply }),
+  z.strictObject({ ...eventHeader, type: z.literal("publication.quote"), payload: quotePublication }),
+  z.strictObject({ ...eventHeader, type: z.enum(edgeActions.publication), payload: publicationTarget }),
+  z.strictObject({ ...eventHeader, type: z.enum(edgeActions.profile), payload: followTarget }),
+]);
+
+export const maxEventBytes = 24 * 1024;
 export const signedEventInput = z.strictObject({
-  canonical: z.string().max(4_096),
+  canonical: z.string().max(maxEventBytes),
   signature,
 });
 
 export type SocialEvent = z.infer<typeof eventEnvelope>;
 export type SignedEvent = z.infer<typeof signedEventInput>;
-export type EventReceipt = { eventId: string; acceptedAt: string };
+export type EventReceipt = { eventId: string; acceptedAt: string; changed?: boolean };
 
 export function walletDelegationMessage(claims: DelegationClaims) {
-  return "Authorize Kalki social profile updates\n\n" + canonicalJson(claims);
+  const title = claims.scopes.some((scope) => graphScopes.some((value) => value === scope))
+    ? "Authorize Kalki social engagement" : claims.scopes.some((scope) => scope !== profileUpdateScope)
+    ? "Authorize Kalki social publishing" : "Authorize Kalki social profile updates";
+  return title + "\n\n" + canonicalJson(claims);
 }
 
 export function possessionMessage(claims: DelegationClaims) {

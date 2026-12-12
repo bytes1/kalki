@@ -55,6 +55,20 @@ Kalki defaults to a five-minute browser-bound challenge and a seven-day absolute
 
 Preprod is the configured public scope. A Yaci instance can use its own `CARDANO_NETWORK=yaci:<instance>` scope. CIP-30 reports Mainnet or Testnet and cannot verify the exact network within Testnet. Verify the network in your wallet before connecting. This sign-in flow needs no Yaci server or blockchain RPC.
 
+### Signed publications
+
+Create a public profile, then publish a post from Home or reply from a conversation. The first publication prompts for fresh wallet approval of the browser's seven-day social grant. Authorize with the wallet that signed in. Use **Authorized devices** on your profile to revoke or rotate the key. Publications use signed events and Neon for persistence. Home shows recent top-level posts, and public profiles have Posts, Replies, and Media tabs. Edits retain prior versions, and deletion keeps a neutral placeholder when a conversation needs it.
+
+Text publishing works with only the Neon and wallet configuration. To enable images, set `MEDIA_PROVIDER=pinata`, `PINATA_JWT`, and `IPFS_GATEWAY_URL` in ignored `web/.env.local`. Use a Pinata JWT with file upload access and an HTTPS Pinata gateway origin, such as your assigned `https://example.mypinata.cloud` gateway. Restart the app after changing the environment. Uploads accept JPEG, PNG, or WebP up to 4 MiB and are re-encoded as WebP. Add an image description and confirm public IPFS storage before publishing. Public copies can remain accessible after a post is deleted.
+
+The [publications protocol](spec/publications.md) documents the signed payloads, version history, cursor ordering, media validation, and abandoned-upload cleanup. The integrated Chrome checks use simulated wallets. The separate Neon test branch runs the concurrent transaction checks.
+
+### Engagement and privacy
+
+Use a publication card to like, repost, quote, or bookmark it. Follow profiles from their public page, connection lists, or the author's menu on a post. The first new public action prompts for a fresh wallet-approved social grant. The Following tab shows chronological activity from followed profiles. Bookmarks are private, and Settings manages blocked and muted profiles.
+
+The [social graph protocol](spec/social-graph.md) describes permission upgrades, visibility, transaction ordering, and pagination.
+
 ### Cardano scaffold in WSL
 
 Use WSL for the original Aiken, MeshJS, and native npm Yaci DevKit workflows below. The root `.env` remains the generated Cardano connection seam.

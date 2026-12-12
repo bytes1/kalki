@@ -6,7 +6,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 
 type StateProps = {
   title: string;
-  description: string;
+  description?: string;
   icon?: LucideIcon;
   children?: ReactNode;
   compact?: boolean;
@@ -17,7 +17,7 @@ export function EmptyState({ title, description, icon: Icon = Inbox, children, c
     <div className={compact ? "empty-state empty-state-compact" : "empty-state"}>
       <span className="state-icon" aria-hidden="true"><Icon size={22} strokeWidth={1.6} /></span>
       <h2>{title}</h2>
-      <p>{description}</p>
+      {description && <p>{description}</p>}
       {children && <div className="state-actions">{children}</div>}
     </div>
   );

@@ -5,6 +5,6 @@ import { withSocialAccount } from "@/lib/social-signing/http";
 
 export function POST(request: NextRequest) {
   return withSocialAccount(request, { action: "event", count: 40 }, async (service, identity) => ({
-    receipt: await service.ingest(identity.userId, await readJson(request, signedEventInput, 12_288)),
+    receipt: await service.ingest(identity.userId, await readJson(request, signedEventInput, 32 * 1024)),
   }));
 }

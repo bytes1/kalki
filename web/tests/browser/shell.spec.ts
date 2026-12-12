@@ -14,6 +14,8 @@ test("serves all shell routes, health, and honest missing data responses", async
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
+    if (process.env.KALKI_EXPECT_NO_DB === "1" && message.location().url.endsWith("/api/v1/feed") &&
+      message.text().includes("503")) return;
     if (message.type() === "error") errors.push(message.text());
   });
 

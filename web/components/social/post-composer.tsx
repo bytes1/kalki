@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ChartNoAxesColumn, ImagePlus, Smile, Trash2, WalletCards, X } from "lucide-react";
 import Image from "next/image";
+import Link from "next/link";
 import { toast } from "sonner";
 import { ProfileAvatar } from "@/components/profile/profile-avatar";
 import {
@@ -14,11 +15,12 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Textarea } from "@/components/ui/textarea";
 import { featureFlags } from "@/lib/features";
+import { codePoints, imageTypes, maxImageBytes, publicationLimit as limit } from "@/lib/publications/contracts";
+import { SignedComposer, type ComposerMode } from "./signed-composer";
+import { usePublicationAccount } from "./publication-account";
 
 export const draftKey = "kalki-post-draft";
 const draftEvent = "kalki:draft";
-const limit = 500;
-const imageTypes = ["image/jpeg", "image/png", "image/webp", "image/gif"];
 const emojis = ["👋", "✨", "💬", "💙", "🎉", "🌱"];
 
 let transientDraft = "";
@@ -34,7 +36,7 @@ function subscribe(callback: () => void) {
 
 function readDraft() {
   try {
-    return (window.localStorage.getItem(draftKey) ?? "").slice(0, limit);
+    return Array.from(window.localStorage.getItem(draftKey) ?? "").slice(0, limit).join("");
   } catch {
     return transientDraft;
   }
@@ -51,7 +53,7 @@ function writeDraft(value: string) {
   window.dispatchEvent(new Event(draftEvent));
 }
 
-export function PostComposer() {
+function GuestComposer() {
   const draft = useSyncExternalStore(subscribe, readDraft, () => "");
   const [image, setImage] = useState<{ name: string; url: string } | null>(null);
   const [emojiOpen, setEmojiOpen] = useState(false);
@@ -69,8 +71,8 @@ export function PostComposer() {
 
   function attach(file: File) {
     setAttachmentError("");
-    if (!imageTypes.includes(file.type) || file.size > 8 * 1024 * 1024) {
-      setAttachmentError("Choose a JPEG, PNG, WebP, or GIF image under 8 MB.");
+    if (!imageTypes.some((mime) => mime === file.type) || file.size > maxImageBytes) {
+      setAttachmentError("Choose a JPEG, PNG, or WebP image up to 4 MiB.");
       return;
     }
     setImage({ name: file.name, url: URL.createObjectURL(file) });
@@ -80,7 +82,7 @@ export function PostComposer() {
     const start = textarea.current?.selectionStart ?? draft.length;
     const end = textarea.current?.selectionEnd ?? draft.length;
     const nextDraft = draft.slice(0, start) + emoji + draft.slice(end);
-    if (nextDraft.length > limit) return;
+    if (codePoints(nextDraft) > limit) return;
     writeDraft(nextDraft);
     setEmojiOpen(false);
     requestAnimationFrame(() => {
@@ -100,10 +102,10 @@ export function PostComposer() {
             id="composer-text"
             placeholder="What’s on your mind?"
             rows={2}
-            maxLength={limit}
+            maxLength={limit * 2}
             value={draft}
             aria-describedby="composer-count composer-status"
-            onChange={(event) => writeDraft(event.target.value)}
+            onChange={(event) => writeDraft(Array.from(event.target.value).slice(0, limit).join(""))}
           />
         </div>
       </div>
@@ -169,11 +171,24 @@ export function PostComposer() {
           )}
         </div>
         <div className="composer-actions">
-          <span id="composer-count" className="composer-count">{draft.length}/{limit}</span>
-          <Button size="sm" disabled={!featureFlags.publications} aria-describedby="composer-status">Publish</Button>
+          <span id="composer-count" className="composer-count">{codePoints(draft)}/{limit}</span>
+          <Button size="sm" disabled aria-describedby="composer-status">Publish</Button>
         </div>
       </div>
-      <p id="composer-status" className="composer-status">Draft only. Publishing isn’t available yet.</p>
+      <p id="composer-status" className="composer-status">Sign in with your wallet to publish.</p>
+    </section>
+  );
+}
+
+export function PostComposer({ mode = { action: "publication.create" }, onDone }: { mode?: ComposerMode; onDone?: () => void }) {
+  const { signedIn, profile, profileError } = usePublicationAccount();
+  if (profile) return <SignedComposer key={profile.id + ":" + mode.action} profile={profile} mode={mode} onDone={onDone} />;
+  if (!signedIn) return mode.action === "publication.create" ? <GuestComposer /> : <p className="composer">Sign in with your wallet to reply.</p>;
+  return (
+    <section className="composer" id={mode.action === "publication.create" ? "composer" : undefined}>
+      {profileError ? <p role="alert">Your profile is temporarily unavailable. Reload this page to try again.</p>
+        : profile === undefined ? <p role="status">Loading your public profile…</p>
+          : <Link href="/profile">Create a public profile to publish.</Link>}
     </section>
   );
 }

@@ -5,6 +5,8 @@ import { delegationChallenges, delegations, profiles, socialEvents, socialOutbox
 import type { AuthEnvironment } from "@/lib/auth/challenge";
 import type { AuthDatabase } from "@/lib/auth/rate-limit";
 import { parseCardanoAddress } from "@/lib/cardano/address";
+import { applyPublicationEvent } from "@/lib/publications/projection";
+import { applyEdgeEvent, isEdgeEvent } from "@/lib/social-graph/projection";
 import {
   handleFormat, normalizeHandle, profileUpdateScope, socialVersion,
   type AuthorizedDevice, type DelegationChallenge, type DelegationClaims, type EventReceipt,
@@ -12,17 +14,13 @@ import {
 } from "./contracts";
 import { decodeSignedEvent, delegationIsActive, verifyDelegationCertificate, verifySocialEvent } from "./verify";
 import type { z } from "zod";
+import { SocialFailure } from "./errors";
+export { SocialFailure } from "./errors";
 
 type Identity = { userId: string; sessionId: string; verifiedAddress: string };
 type Context = Pick<AuthEnvironment, "scope" | "origin">;
 const challengeTtl = 5 * 60_000;
 const delegationTtl = 7 * 86_400_000;
-
-export class SocialFailure extends Error {
-  constructor(readonly status: number, readonly code: string, message: string) {
-    super(message);
-  }
-}
 
 function invalidChallenge() {
   return new SocialFailure(409, "CHALLENGE_INVALID", "This device request expired or was already used. Start again.");
@@ -110,7 +108,7 @@ export function socialService(db: AuthDatabase, config: Context) {
       version: socialVersion, domain: "kalki.social.delegation.v1", id: randomUUID(), actor: profile.id,
       origin: config.origin, environment: config.scope, address: address.address,
       credentialType: address.kind, credentialHash: address.credentialHash,
-      publicKey: input.publicKey, scopes: [profileUpdateScope],
+      publicKey: input.publicKey, scopes: input.scopes ?? [profileUpdateScope],
       notBefore: new Date(now).toISOString(), expiresAt: new Date(now + delegationTtl).toISOString(), replaces: input.replaces,
     };
     await db.transaction(async (tx) => {
@@ -203,30 +201,44 @@ export function socialService(db: AuthDatabase, config: Context) {
       )).for("update");
       if (!device || !verifySocialEvent(event, device.claims, {
         actor: profile.id, origin: config.origin, environment: config.scope,
-      })) throw new SocialFailure(403, "EVENT_UNAUTHORIZED", "This signature cannot update the current profile.");
+      })) throw new SocialFailure(403, "EVENT_UNAUTHORIZED", "This device signature does not authorize the requested action.");
 
       // A retry of an accepted event returns its receipt without applying it again.
       const [existing] = await tx.select().from(socialEvents).where(eq(socialEvents.id, eventId));
-      if (existing) return { eventId, acceptedAt: existing.acceptedAt.toISOString(), duplicate: true };
+      if (existing) return { eventId, acceptedAt: existing.acceptedAt.toISOString(), changed: existing.projectionChanged, duplicate: true };
 
       // Serialize projection changes from different devices before taking the acceptance time.
-      await tx.select({ id: profiles.id }).from(profiles).where(eq(profiles.id, profile.id)).for("update");
-      const [{ epoch_ms }] = (await tx.execute<{ epoch_ms: number }>(
-        sql`select floor(extract(epoch from clock_timestamp()) * 1000)::float8 as epoch_ms`,
-      )).rows;
-      const now = new Date(epoch_ms);
-      if (!delegationIsActive(device.claims, device.revokedAt, now)) {
-        throw new SocialFailure(403, "DEVICE_INACTIVE", "Authorize this device again before signing a new update.");
+      await tx.select({ id: profiles.id }).from(profiles).where(eq(profiles.id, profile.id)).for("no key update");
+      async function authorizedTime() {
+        const [{ epoch_ms }] = (await tx.execute<{ epoch_ms: number }>(
+          sql`select floor(extract(epoch from clock_timestamp()) * 1000)::float8 as epoch_ms`,
+        )).rows;
+        const clock = new Date(epoch_ms);
+        if (!delegationIsActive(device.claims, device.revokedAt, clock)) {
+          throw new SocialFailure(403, "DEVICE_INACTIVE", "Authorize this device again before signing a new update.");
+        }
+        return clock;
       }
+      const now = await authorizedTime();
       if (sequence !== device.lastSequence + BigInt(1)) {
         throw new SocialFailure(409, "SEQUENCE_CONFLICT", "Another update changed the device sequence. Review your changes and try again.");
       }
 
       await tx.insert(socialEvents).values({ id: eventId, delegationId: device.id, sequence, canonical, signature, acceptedAt: now });
-      await tx.update(profiles).set({ ...envelope.payload, updatedAt: now }).where(eq(profiles.id, profile.id));
-      await tx.insert(socialOutbox).values({ eventId, createdAt: now });
+      let changed = true;
+      const context = { userId, profileId: profile.id, eventId, now };
+      if (envelope.type === profileUpdateScope) {
+        await tx.update(profiles).set({ ...envelope.payload, updatedAt: now }).where(eq(profiles.id, profile.id));
+      } else {
+        if (isEdgeEvent(envelope)) changed = await applyEdgeEvent(tx, envelope, context);
+        else await applyPublicationEvent(tx, envelope, context);
+        // Projection locks may have delayed acceptance beyond the original validity check.
+        await authorizedTime();
+      }
+      if (changed) await tx.insert(socialOutbox).values({ eventId, createdAt: now });
+      else await tx.update(socialEvents).set({ projectionChanged: false }).where(eq(socialEvents.id, eventId));
       await tx.update(delegations).set({ lastSequence: sequence }).where(eq(delegations.id, device.id));
-      return { eventId, acceptedAt: now.toISOString(), duplicate: false };
+      return { eventId, acceptedAt: now.toISOString(), changed, duplicate: false };
     });
   }
 

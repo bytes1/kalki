@@ -5,7 +5,7 @@ import { parseCardanoAddress } from "@/lib/cardano/address";
 import { verifyWalletSignature, type WalletProof } from "@/lib/cardano/signatures";
 import { canonicalJson } from "./canonical";
 import {
-  delegationClaims, eventEnvelope, possessionMessage, signedEventInput, walletDelegationMessage,
+  delegationClaims, eventEnvelope, maxEventBytes, possessionMessage, signedEventInput, walletDelegationMessage,
   type DelegationClaims,
 } from "./contracts";
 
@@ -35,7 +35,7 @@ export function decodeSignedEvent(input: unknown) {
   if (!checked.success) return null;
   const { canonical, signature } = checked.data;
   const bytes = new TextEncoder().encode(canonical);
-  if (bytes.length > 4_096) return null;
+  if (bytes.length > maxEventBytes) return null;
   try {
     const parsed = eventEnvelope.safeParse(JSON.parse(canonical));
     if (!parsed.success || canonicalJson(parsed.data) !== canonical) return null;

@@ -15,6 +15,20 @@
       "when": 1797105994145,
       "tag": "0001_profiles_and_delegation",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797107573258,
+      "tag": "0002_publications_and_media",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797141716363,
+      "tag": "0003_social_graph_and_engagement",
+      "breakpoints": true
     }
   ]
 }

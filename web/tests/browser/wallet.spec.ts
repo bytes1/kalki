@@ -6,10 +6,12 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { parseCardanoAddress } from "@/lib/cardano/address";
 import { verifyWalletSignature } from "@/lib/cardano/signatures";
+import { publishingScopes, socialScopes } from "@/lib/social-signing/contracts";
 import type { WalletSession } from "@/lib/auth/contracts";
 import type { AuthorizedDevice, DelegationClaims, PublicProfile, SignedEvent } from "@/lib/social-signing/contracts";
 import { decodeSignedEvent, verifyDelegationCertificate, verifySocialEvent } from "@/lib/social-signing/verify";
 import { initialProfile } from "../fixtures/social";
+import type { PublicPublication } from "@/lib/publications/contracts";
 import { walletFixture } from "../fixtures/wallet";
 
 const payment = walletFixture();
@@ -256,6 +258,8 @@ test("onboards, signs profile edits with a non-extractable key, recovers a retry
   await page.route("**/api/v1/**", async (route) => {
     const pathname = new URL(route.request().url()).pathname;
     const method = route.request().method();
+    if (pathname.endsWith("/media/config")) return route.fulfill({ json: { enabled: false } });
+    if (pathname === "/api/v1/profiles") return route.fulfill({ json: { items: [] } });
     if (pathname.endsWith("/me/profile")) {
       if (method === "POST") {
         const fields = route.request().postDataJSON();
@@ -380,4 +384,373 @@ test("the browser blocks signing without IndexedDB and still lists remote device
   await expect(page.getByRole("button", { name: "Authorize this browser", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Sign and save profile" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Revoke Remote browser" })).toBeEnabled();
+});
+
+test("upgrades a profile key, safely retries a signed publication, and edits and tombstones it", async ({ page }) => {
+  const { signed, transactions } = await injectWallet(page);
+  await mockAuth(page);
+  const now = new Date().toISOString();
+  const profile: PublicProfile = { ...initialProfile, id: randomUUID(), handle: "ada_example", createdAt: now, updatedAt: now };
+  const origin = "http://127.0.0.1:3012";
+  let device: AuthorizedDevice | null = null;
+  let claims: DelegationClaims;
+  let challengeDevice = "";
+  let publication: PublicPublication | null = null;
+  let allowMedia = false;
+  let createRequest: SignedEvent | undefined;
+  let retries = 0;
+  let uploads = 0;
+  await page.route("**/api/v1/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    const method = route.request().method();
+    if (pathname.endsWith("/me/profile")) return route.fulfill({ json: { profile } });
+    if (pathname.endsWith("/media/config")) return route.fulfill({ json: { enabled: allowMedia } });
+    if (pathname === "/api/v1/profiles") return route.fulfill({ json: { items: [] } });
+    if (pathname.endsWith("/media/upload")) {
+      uploads++;
+      expect(route.request().headers()["x-kalki-public-ipfs"]).toBe("confirmed");
+      expect(route.request().headers()["x-kalki-actor"]).toBe(profile.id);
+      return route.fulfill({ status: 502, json: { error: { message: "The test provider could not pin this image." } } });
+    }
+    if (pathname.endsWith("/feed") || pathname.endsWith("/publications")) {
+      return route.fulfill({ json: { items: publication && !publication.deleted ? [publication] : [], nextCursor: null } });
+    }
+    if (pathname.endsWith("/challenge")) {
+      const body = route.request().postDataJSON();
+      challengeDevice = body.deviceId;
+      expect(body.replaces).toBe(device?.id ?? null);
+      claims = {
+        ...body, version: 1, domain: "kalki.social.delegation.v1", id: randomUUID(), actor: profile.id,
+        address: stake.address, credentialType: "stake", credentialHash: stake.hash, origin,
+        environment: "preprod", notBefore: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 604_800_000).toISOString(), scopes: body.scopes ?? ["profile.update"],
+      };
+      // The persisted certificate contains only protocol fields.
+      delete (claims as DelegationClaims & { deviceId?: string }).deviceId;
+      delete (claims as DelegationClaims & { label?: string }).label;
+      return route.fulfill({ json: { challenge: { claims, challengeExpiresAt: new Date(Date.now() + 300_000).toISOString() } } });
+    }
+    if (pathname.endsWith("/delegations") && method === "POST") {
+      const body = route.request().postDataJSON();
+      expect(body.challengeId).toBe(claims.id);
+      expect(verifyDelegationCertificate(claims, body, body.possession)).toEqual(claims);
+      device = {
+        id: claims.id, deviceId: challengeDevice, label: "This browser", publicKey: claims.publicKey,
+        scopes: claims.scopes, expiresAt: claims.expiresAt, revokedAt: null, active: true, lastSequence: "0",
+      };
+      return route.fulfill({ json: { device } });
+    }
+    if (pathname.endsWith("/delegations")) return route.fulfill({ json: { devices: device ? [device] : [] } });
+    expect(pathname).toBe("/api/v1/events");
+    const input: SignedEvent = route.request().postDataJSON();
+    const event = decodeSignedEvent(input)!;
+    expect(verifySocialEvent(event, claims, { actor: profile.id, origin, environment: "preprod" })).toBe(true);
+    expect(device?.scopes).toEqual([...publishingScopes]);
+    const { envelope } = event;
+    if (envelope.type === "publication.create") {
+      if (createRequest) {
+        expect(input).toEqual(createRequest);
+        retries++;
+      } else {
+        createRequest = input;
+        publication = {
+          id: envelope.payload.publicationId, author: profile, parentId: null, rootId: null, depth: 0,
+          version: 1, createdAt: now, updatedAt: now, deleted: false, text: envelope.payload.content,
+          contentWarning: envelope.payload.contentWarning, media: [], replies: 0,
+        };
+        device = { ...device!, lastSequence: envelope.seq };
+        return route.abort("connectionreset");
+      }
+    } else if (envelope.type === "publication.edit") {
+      expect(envelope.payload.expectedVersion).toBe(publication?.version);
+      publication = { ...publication!, version: 2, text: envelope.payload.content, contentWarning: envelope.payload.contentWarning };
+    } else if (envelope.type === "publication.delete") {
+      expect(envelope.payload.expectedVersion).toBe(publication?.version);
+      publication = { ...publication!, deleted: true, text: null, media: [] };
+    } else {
+      throw new Error("Unexpected fixture publication event");
+    }
+    device = { ...device!, lastSequence: envelope.seq };
+    return route.fulfill({ json: { receipt: { eventId: event.eventId, acceptedAt: now, duplicate: retries > 0 } } });
+  });
+
+  await signInToProfile(page);
+  await page.getByRole("button", { name: "Authorize this browser", exact: true }).click();
+  await expect(page.getByText("This browser is authorized.", { exact: true })).toBeVisible();
+  const nav = page.getByRole("navigation", { name: "Main navigation" });
+  await nav.getByRole("link", { name: "Home", exact: true }).click();
+  const textbox = page.getByRole("textbox", { name: "Create a post" });
+  await textbox.fill("A signed Kalki publication");
+  await page.getByLabel("Content warning (optional)").fill("Discussion of spoilers");
+  await expect(page.getByRole("button", { name: "Image uploads unavailable" })).toBeDisabled();
+  await page.getByRole("button", { name: "Publish", exact: true }).click();
+  const approval = page.getByRole("alertdialog", { name: "Authorize publishing on this browser" });
+  await expect(approval.getByText(/seven days of permission/)).toBeVisible();
+  await approval.getByRole("button", { name: "Approve in wallet" }).click();
+  const main = page.getByRole("main");
+  await expect(main.getByRole("alert")).toContainText("could not reach");
+  await expect(textbox).toHaveValue("A signed Kalki publication");
+  await page.reload();
+  await expect(textbox).toHaveValue("A signed Kalki publication");
+  await page.getByRole("button", { name: "Retry signed publication" }).click();
+  const card = main.getByRole("article");
+  await expect(card.getByText("Discussion of spoilers")).toBeVisible();
+  await expect(card.getByText("A signed Kalki publication")).toHaveCount(0);
+  await card.getByRole("button", { name: "Reveal publication" }).click();
+  await expect(card.getByText("A signed Kalki publication")).toBeVisible();
+  expect(retries).toBe(1);
+
+  allowMedia = true;
+  await card.getByRole("button", { name: "More publication actions" }).click();
+  await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+  const edit = page.getByRole("dialog", { name: "Edit publication" });
+  await edit.getByRole("textbox", { name: "Edit publication" }).fill("Updated signed publication");
+  await edit.getByLabel("Content warning (optional)").fill("");
+  await edit.getByRole("button", { name: "Sign and save edit" }).click();
+  await expect(card.getByText("Updated signed publication")).toBeVisible();
+  await expect(card.getByText("Edited", { exact: true })).toBeVisible();
+
+  const screenshots = process.env.KALKI_SCREENSHOT_DIR;
+  if (screenshots) {
+    await mkdir(screenshots, { recursive: true });
+    await page.screenshot({ path: path.join(screenshots, "kalki-part05-publication-fixture.png"), animations: "disabled" });
+  }
+
+  await expect(page.getByRole("button", { name: "Add images" })).toBeEnabled();
+  await textbox.fill("Draft retained after upload failure");
+  await main.locator('input[type="file"]').setInputFiles({
+    name: "fixture.png", mimeType: "image/png", buffer: Buffer.from([137, 80, 78, 71]),
+  });
+  await page.getByLabel("Image 1 description").fill("Synthetic image");
+  await page.getByRole("checkbox", { name: /Pin these images publicly/ }).check();
+  await page.getByRole("button", { name: "Publish", exact: true }).click();
+  await expect(main.getByRole("alert")).toHaveText("The test provider could not pin this image.");
+  await expect(textbox).toHaveValue("Draft retained after upload failure");
+  expect(uploads).toBe(1);
+
+  await card.getByRole("button", { name: "More publication actions" }).click();
+  await page.getByRole("menuitem", { name: "Delete", exact: true }).click();
+  await page.getByRole("dialog", { name: "Delete publication" }).getByRole("button", { name: "Sign and delete" }).click();
+  await expect(card).toHaveCount(0);
+  await expect(textbox).toHaveValue("Draft retained after upload failure");
+  expect(signed).toHaveLength(3);
+  expect(transactions).toEqual([]);
+});
+
+test("the credential-free publication APIs report the unavailable database and media capability", async ({ request }) => {
+  test.skip(process.env.KALKI_EXPECT_NO_DB !== "1", "This check requires an intentionally unconfigured application.");
+  expect((await request.get("/api/v1/feed")).status()).toBe(503);
+  expect((await request.get("/api/v1/posts/" + randomUUID())).status()).toBe(503);
+  expect(await (await request.get("/api/v1/media/config")).json()).toEqual({ enabled: false });
+});
+
+test("upgrades a device and reconciles signed engagement and private preferences", async ({ page }) => {
+  const { transactions } = await injectWallet(page);
+  await mockAuth(page);
+  const now = new Date().toISOString();
+  const actor = { ...initialProfile, id: randomUUID(), handle: "graph_reader", createdAt: now, updatedAt: now };
+  const author = { ...initialProfile, id: randomUUID(), handle: "graph_author", displayName: "Graph Author" };
+  const original: PublicPublication = {
+    id: randomUUID(), author, parentId: null, rootId: null, depth: 0, createdAt: now, updatedAt: now,
+    version: 1, deleted: false, text: "Original graph fixture", contentWarning: null, media: [], replies: 0,
+  };
+  let claims: DelegationClaims;
+  let device: AuthorizedDevice | null = null;
+  let candidateId = "";
+  let quote: PublicPublication | null = null;
+  const state = { liked: false, follows: false, reposted: false, bookmarked: false, blocked: false, muted: false };
+  let refuse = false;
+  const events: string[] = [];
+  const accepted = new Set<string>();
+  const origin = "http://127.0.0.1:3012";
+  const post = () => ({
+    ...original,
+    engagement: { likes: Number(state.liked), reposts: Number(state.reposted), quotes: quote ? 1 : 0, viewer: {
+      liked: state.liked, reposted: state.reposted, bookmarked: state.bookmarked, followsAuthor: state.follows,
+    } },
+  });
+  await page.route("**/api/v1/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname.slice("/api/v1/".length);
+    const method = route.request().method();
+    if (pathname === "me/profile") return route.fulfill({ json: { profile: actor } });
+    if (pathname === "media/config") return route.fulfill({ json: { enabled: false } });
+    if (pathname === "profiles") return route.fulfill({ json: { items: [] } });
+    if (pathname === "feed" || pathname === "feed/following") {
+      const visible = !state.muted && !state.blocked && (pathname === "feed" || state.follows);
+      return route.fulfill({ json: { items: [...(pathname === "feed" && quote ? [quote] : []), ...(visible ? [post()] : [])], nextCursor: null } });
+    }
+    if (pathname.endsWith("/graph")) return route.fulfill({ json: {
+      graph: { followers: Number(state.follows), following: 0, viewer: {
+        following: state.follows, followsViewer: false, blocked: state.blocked, muted: state.muted,
+      } },
+    } });
+    if (pathname.endsWith("/followers") || pathname.endsWith("/following")) {
+      const person = pathname.endsWith("/followers") ? actor : author;
+      return route.fulfill({ json: { items: state.follows ? [{ ...person, at: now, following: person.id === author.id, mutual: false }] : [], nextCursor: null } });
+    }
+    if (pathname === "bookmarks") return route.fulfill({ json: {
+      items: state.bookmarked ? [{ id: original.id, at: now, publication: post() }] : [], nextCursor: null,
+    } });
+    if (pathname === "bookmarks/" + original.id) {
+      state.bookmarked = method === "PUT";
+      return route.fulfill({ json: { active: state.bookmarked } });
+    }
+    if (pathname.startsWith("privacy/")) {
+      const key = pathname.includes("/blocks") ? "blocked" : "muted";
+      if (method === "GET") return route.fulfill({ json: {
+        items: state[key] ? [{ ...author, at: now }] : [], nextCursor: null,
+      } });
+      expect(pathname.endsWith(author.id)).toBe(true);
+      state[key] = method === "PUT";
+      return route.fulfill({ json: { active: state[key] } });
+    }
+    if (pathname === "delegations/challenge") {
+      const body = route.request().postDataJSON();
+      candidateId = body.deviceId;
+      expect(body.replaces).toBe(device?.id ?? null);
+      claims = {
+        version: 1, domain: "kalki.social.delegation.v1", id: randomUUID(), actor: actor.id, origin,
+        environment: "preprod", address: stake.address, credentialType: "stake", credentialHash: stake.hash,
+        publicKey: body.publicKey, scopes: body.scopes ?? ["profile.update"], notBefore: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 604_800_000).toISOString(), replaces: body.replaces,
+      };
+      return route.fulfill({ json: { challenge: { claims, challengeExpiresAt: new Date(Date.now() + 300_000).toISOString() } } });
+    }
+    if (pathname === "delegations" && method === "GET") return route.fulfill({ json: { devices: device ? [device] : [] } });
+    if (pathname === "delegations" && method === "POST") {
+      const input = route.request().postDataJSON();
+      expect(verifyDelegationCertificate(claims, input, input.possession)).toEqual(claims);
+      device = { id: claims.id, deviceId: candidateId, label: "This browser", publicKey: claims.publicKey,
+        scopes: claims.scopes, expiresAt: claims.expiresAt, revokedAt: null, active: true, lastSequence: "0" };
+      return route.fulfill({ json: { device } });
+    }
+    expect(pathname).toBe("events");
+    const input: SignedEvent = route.request().postDataJSON();
+    const event = decodeSignedEvent(input)!;
+    expect(verifySocialEvent(event, claims!, { actor: actor.id, origin, environment: "preprod" })).toBe(true);
+    expect(device?.scopes).toEqual([...socialScopes]);
+    if (accepted.has(event.eventId)) return route.fulfill({ json: { receipt: {
+      eventId: event.eventId, acceptedAt: now, changed: true, duplicate: true,
+    } } });
+    const { type, seq, payload } = event.envelope;
+    expect(BigInt(seq)).toBe(BigInt(device!.lastSequence) + 1n);
+    if (refuse) {
+      refuse = false;
+      return route.fulfill({ status: 403, json: { error: { code: "INTERACTION_UNAVAILABLE", message: "Interaction is unavailable." } } });
+    }
+    events.push(type);
+    accepted.add(event.eventId);
+    if (type === "reaction.like" || type === "reaction.unlike") state.liked = type === "reaction.like";
+    if (type === "repost.create" || type === "repost.delete") state.reposted = type === "repost.create";
+    if (type === "follow.create" || type === "follow.delete") state.follows = type === "follow.create";
+    if (type === "publication.quote" && "quotedPublicationId" in payload) {
+      expect(payload.quotedPublicationId).toBe(original.id);
+      quote = { ...original, id: payload.publicationId, author: actor, text: payload.content,
+        quote: { id: original.id, author, text: original.text, contentWarning: null } };
+    }
+    device = { ...device!, lastSequence: seq };
+    return route.fulfill({ json: { receipt: { eventId: event.eventId, acceptedAt: now, changed: true } } });
+  });
+  await signInToProfile(page);
+  await page.getByRole("button", { name: "Authorize this browser", exact: true }).click();
+  await expect(page.getByText("This browser is authorized.", { exact: true })).toBeVisible();
+  const main = page.getByRole("main");
+  const nav = page.getByRole("navigation", { name: "Main navigation" });
+  await nav.getByRole("link", { name: "Home", exact: true }).click();
+  const originalCard = main.getByRole("article").filter({ has: page.getByRole("link", { name: "Graph Author profile", exact: true }) });
+  const like = originalCard.getByRole("button", { name: "Like", exact: true });
+  const unlike = originalCard.getByRole("button", { name: "Unlike", exact: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(like).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await like.click();
+  const approval = page.getByRole("alertdialog", { name: "Authorize social engagement on this browser" });
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("fixture-wallet-change", { detail: { decline: true } })));
+  await approval.getByRole("button", { name: "Approve in wallet" }).click();
+  await expect(approval.getByRole("alert")).toContainText("did not approve");
+  await approval.getByRole("button", { name: "Cancel" }).click();
+  await expect(like).toHaveAttribute("aria-pressed", "false");
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent("fixture-wallet-change", { detail: { decline: false } })));
+  refuse = true;
+  await like.click();
+  await approval.getByRole("button", { name: "Approve in wallet" }).click();
+  await expect(originalCard.getByRole("alert")).toContainText("Interaction is unavailable");
+  await expect(like).toHaveAttribute("aria-pressed", "false");
+  const likeRefresh = page.waitForResponse((response) => response.url().endsWith("/api/v1/feed") && events.includes("reaction.like"));
+  await like.click();
+  await likeRefresh;
+  await expect(unlike).toBeEnabled();
+  await page.reload();
+  await expect(unlike).toHaveAttribute("aria-pressed", "true");
+  await unlike.click();
+  await expect(like).toHaveAttribute("aria-pressed", "false");
+  await originalCard.getByRole("button", { name: "Repost", exact: true }).click();
+  await originalCard.getByRole("button", { name: "Undo repost" }).click();
+  await expect(originalCard.getByRole("button", { name: "Repost", exact: true })).toBeVisible();
+  await originalCard.getByRole("button", { name: "Quote publication" }).click();
+  const quoteDialog = page.getByRole("dialog", { name: "Quote publication" });
+  await quoteDialog.getByRole("textbox", { name: "Quote publication" }).fill("My quote commentary");
+  await quoteDialog.getByRole("button", { name: "Publish quote" }).click();
+  await expect(main.getByText("My quote commentary")).toBeVisible();
+  const screenshots = process.env.KALKI_SCREENSHOT_DIR;
+  if (screenshots) {
+    await mkdir(screenshots, { recursive: true });
+    await page.screenshot({ path: path.join(screenshots, "kalki-part06-graph-fixture.png"), animations: "disabled" });
+  }
+  await originalCard.getByRole("button", { name: "Save bookmark" }).click();
+  await expect(originalCard.getByRole("button", { name: "Remove bookmark" })).toBeVisible();
+  await nav.getByRole("link", { name: "Bookmarks", exact: true }).click();
+  await expect(main.getByText("Original graph fixture")).toBeVisible();
+  await main.getByRole("button", { name: "Remove bookmark" }).click();
+  await expect(main.getByRole("heading", { name: "No saved posts" })).toBeVisible();
+
+  await nav.getByRole("link", { name: "Home", exact: true }).click();
+  async function authorOptions() {
+    await originalCard.getByRole("button", { name: "More publication actions" }).click();
+    await page.getByRole("menuitem", { name: "Follow options for @graph_author" }).click();
+    return page.getByRole("dialog", { name: "Follow options" });
+  }
+  const options = await authorOptions();
+  await options.getByRole("button", { name: "Follow", exact: true }).click();
+  await expect.poll(() => state.follows).toBe(true);
+  await page.goto("/u/graph_author/followers");
+  await expect(main.getByText("@graph_reader", { exact: false })).toBeVisible();
+  await page.goto("/u/graph_reader/following");
+  await expect(main.getByRole("link", { name: /Graph Author/ })).toBeVisible();
+  await nav.getByRole("link", { name: "Home", exact: true }).click();
+  await page.getByRole("tab", { name: "Following", exact: true }).click();
+  await expect(originalCard).toBeVisible();
+  const mute = await authorOptions();
+  await mute.getByRole("button", { name: "Profile actions" }).click();
+  await mute.getByRole("button", { name: "Mute", exact: true }).click();
+  await expect(main.getByRole("heading", { name: "No posts from people you follow" })).toBeVisible();
+  await nav.getByRole("link", { name: "Settings", exact: true }).click();
+  await main.getByRole("button", { name: "Unmute", exact: true }).click();
+  await expect(main.getByRole("heading", { name: "No muted profiles" })).toBeVisible();
+  await nav.getByRole("link", { name: "Home", exact: true }).click();
+  const block = await authorOptions();
+  await block.getByRole("button", { name: "Profile actions" }).click();
+  await block.getByRole("button", { name: "Block", exact: true }).click();
+  await block.getByRole("button", { name: "Confirm block" }).click();
+  await expect(originalCard).toHaveCount(0);
+  await nav.getByRole("link", { name: "Settings", exact: true }).click();
+  await main.getByRole("button", { name: "Unblock", exact: true }).click();
+  await expect(main.getByRole("heading", { name: "No blocked profiles" })).toBeVisible();
+  await page.goto("/u/graph_reader/following");
+  await main.getByRole("button", { name: "Unfollow", exact: true }).click();
+  await expect(main.getByRole("heading", { name: "No followed profiles yet" })).toBeVisible();
+  expect(events).toEqual(["reaction.like", "reaction.unlike", "repost.create", "repost.delete", "publication.quote", "follow.create", "follow.delete"]);
+  expect(transactions).toEqual([]);
+});
+
+test("private graph endpoints require a session and reject cross-origin writes", async ({ request }) => {
+  const id = randomUUID();
+  for (const route of ["bookmarks", "privacy/blocks", "privacy/mutes", "feed/following"]) {
+    expect((await request.get("/api/v1/" + route)).status()).toBe(401);
+  }
+  for (const path of ["bookmarks/" + id, "privacy/blocks/" + id, "privacy/mutes/" + id]) {
+    expect((await request.put("/api/v1/" + path, { headers: { origin: "https://elsewhere.example" } })).status()).toBe(403);
+    expect((await request.delete("/api/v1/" + path, { headers: { origin: "http://127.0.0.1:3012" } })).status()).toBe(401);
+  }
 });

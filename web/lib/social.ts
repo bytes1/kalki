@@ -10,13 +10,7 @@ export type SocialProfile = {
   following?: number;
 };
 
-export type Publication = {
-  id: string;
-  author: SocialProfile;
-  published: { label: string; dateTime: string };
-  text: string;
-  media?: { src: string; alt: string; width: number; height: number };
-};
+export type Publication = import("@/lib/publications/contracts").PublicPublication;
 
 type FutureFeedKind = "trade" | "position" | "market" | "payment" | "community" | "collectible";
 

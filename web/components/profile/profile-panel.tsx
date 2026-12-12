@@ -6,6 +6,8 @@ import { ShareButton } from "@/components/shared/share-button";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { FeedPublications } from "@/components/social/home-feed";
+import { PublicationList } from "@/components/social/publication-list";
+import { ProfileGraphControls } from "./profile-graph";
 import { featureFlags } from "@/lib/features";
 import type { FeedItem, SocialProfile } from "@/lib/social";
 
@@ -13,11 +15,14 @@ const tabs = [
   { key: "posts", label: "Posts", icon: FileText, empty: "No publications yet" },
   { key: "replies", label: "Replies", icon: MessageCircle, empty: "No replies yet" },
   { key: "media", label: "Media", icon: ImageIcon, empty: "No media yet" },
+  { key: "reposts", label: "Reposts", icon: MessageCircle, empty: "No reposts yet" },
 ] as const;
 
-export function ProfilePanel({ profile, content }: {
+export function ProfilePanel({ profile, profileId, content, showPublications = false }: {
   profile?: SocialProfile;
+  profileId?: string;
   content?: Partial<Record<(typeof tabs)[number]["key"], readonly FeedItem[]>>;
+  showPublications?: boolean;
 }) {
   const website = profile?.website && URL.canParse(profile.website) ? new URL(profile.website) : null;
   const webLink = website && (website.protocol === "https:" || website.protocol === "http:") ? website : null;
@@ -34,8 +39,8 @@ export function ProfilePanel({ profile, content }: {
           {profile && (
             <div className="action-row">
               <ShareButton path={"/u/" + encodeURIComponent(profile.handle)} label="Share profile" iconOnly />
-              <Button size="sm" variant="outline" disabled={!featureFlags.socialGraph}><MessageCircle aria-hidden="true" /> Message</Button>
-              <Button size="sm" disabled={!featureFlags.socialGraph}><UserPlus aria-hidden="true" /> Follow</Button>
+              <Button size="sm" variant="outline" disabled><MessageCircle aria-hidden="true" /> Message</Button>
+              {!profileId && <Button size="sm" disabled><UserPlus aria-hidden="true" /> Follow</Button>}
             </div>
           )}
         </div>
@@ -56,6 +61,7 @@ export function ProfilePanel({ profile, content }: {
               <Button size="sm" variant="outline" disabled={!featureFlags.payments}>Send (upcoming)</Button>
               <Button size="sm" variant="outline" disabled={!featureFlags.tipping}>Tip (upcoming)</Button>
             </div>
+            {profileId && <ProfileGraphControls id={profileId} handle={profile.handle} />}
           </>
         )}
       </section>
@@ -65,7 +71,9 @@ export function ProfilePanel({ profile, content }: {
         </TabsList>
         {tabs.map(({ key, label, icon, empty }) => (
           <TabsContent key={key} value={key} className="feed-panel">
-            {content?.[key]?.some((item) => item.kind === "publication") ? (
+            {profile && showPublications ? (
+              <PublicationList endpoint={"profiles/" + encodeURIComponent(profile.handle) + "/publications?list=" + key} empty={empty} />
+            ) : content?.[key]?.some((item) => item.kind === "publication") ? (
               <FeedPublications items={content[key]} />
             ) : (
               <EmptyState icon={icon} title={empty} description={profile ? label + " from this profile will appear here." : "Your profile activity will appear here once an account is connected."} />

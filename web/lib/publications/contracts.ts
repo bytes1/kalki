@@ -80,5 +80,11 @@ export type PublicPublication = {
   engagement?: import("@/lib/social-graph/contracts").Engagement;
   quote?: { id: string; author: { id: string; handle: string; displayName: string }; text: string | null; contentWarning: string | null } | null;
   activity?: { id: string; at: string; repostedBy?: { id: string; handle: string; displayName: string } };
+  anchor?: {
+    eventId: string;
+    status: import("@/lib/anchors/contracts").PublicationAnchorBadge;
+    batchId: string | null;
+    transactionHash: string | null;
+  };
 };
 export type PublicationPage = { items: PublicPublication[]; nextCursor: string | null };

@@ -3,7 +3,7 @@
 import type { LucideIcon } from "lucide-react";
 import {
   Bell, Bookmark, ChartNoAxesCombined,
-  CircleGauge, Compass, Ellipsis, House, MessageCircle, Settings2, TrendingUp,
+  CircleGauge, Compass, Ellipsis, House, MessageCircle, Settings2, ShieldCheck, TrendingUp,
   Trophy, UserRound, UsersRound, Wallet,
 } from "lucide-react";
 import Link from "next/link";
@@ -38,6 +38,7 @@ const sections: { title: string; items: NavItem[] }[] = [
     title: "Account",
     items: [
       { label: "Wallet", href: "/wallet", icon: Wallet },
+      { label: "Proofs", href: "/proofs", icon: ShieldCheck },
       { label: "Settings", href: "/settings", icon: Settings2 },
     ],
   },

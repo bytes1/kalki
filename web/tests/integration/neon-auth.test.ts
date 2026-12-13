@@ -6,8 +6,12 @@ import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDatabase } from "@/db";
 import {
-  authChallenges, delegations, media, onchainProfiles, paymentIntents, paymentReceipts, paymentRequests, publications, publicationMedia, publicationVersions, sessions, socialEvents, socialOutbox, users, wallets,
+  anchorBatches, anchorBatchEvents, authChallenges, delegations, media, onchainProfiles, paymentIntents, paymentReceipts, paymentRequests, publications, publicationMedia, publicationVersions, sessions, socialEvents, socialOutbox, users, wallets,
 } from "@/db/schema";
+import { ANCHOR_METADATA_LABEL, buildAnchorChainMetadata } from "@/lib/anchors/contracts";
+import { verifyMerkleProof } from "@/lib/anchors/merkle";
+import type { AnchorChainTransaction, AnchorProvider } from "@/lib/anchors/provider";
+import { anchorService, publicationAnchorMap } from "@/lib/anchors/service";
 import { DEFAULT_V3_COST_MODEL_LIST } from "@meshsdk/common";
 import { toPlutusData } from "@meshsdk/core-cst";
 import { loadProfileBlueprint } from "@/lib/onchain-identity/blueprint";
@@ -26,7 +30,7 @@ import { walletFixture, testAuthConfig } from "../fixtures/wallet";
 import { initialProfile, profileUpdate, socialKeyFixture } from "../fixtures/social";
 import { exerciseActivityCursor, exerciseGraph, graphAccount, graphBody } from "../fixtures/graph";
 import { profileGraph } from "@/lib/social-graph/queries";
-import { setPreference } from "@/lib/social-graph/preferences";
+import { setBookmark, setPreference } from "@/lib/social-graph/preferences";
 import { createRequest, issueDestination, readRequest, verifyDestination } from "@/lib/payments/destinations";
 import { paymentService } from "@/lib/payments/service";
 import { inspectPayment } from "@/lib/payments/ledger";
@@ -670,5 +674,147 @@ describe.skipIf(!testUrl)("isolated Neon test branch", () => {
     const offlineSvc = onchainIdentityService(db, { origin, confirmationDepth: 3, chain: null, blueprint });
     const staleView = await offlineSvc.publicIdentity(owner.profile.handle, { forceFresh: false });
     expect(staleView).toMatchObject({ stale: true, badgeVerified: false, status: "ownership_unverified" });
+  }, 90_000);
+
+  it("batches eligible public events only, enforces operator auth, confirms metadata anchors, and handles edits/deletions/rollbacks", async () => {
+    const { db } = database;
+    const operator = await paymentAccount();
+    const author = await paymentAccount();
+    const origin = testAuthConfig.origin;
+    const accounts = socialService(db, testAuthConfig);
+    const social = socialKeyFixture();
+    const { claims } = await accounts.issue(author.identity, {
+      deviceId: randomUUID(), label: "Anchor fixture", publicKey: social.publicKey, scopes: [...socialScopes], replaces: null,
+    });
+    await accounts.complete(author.identity, {
+      challengeId: claims.id, ...author.wallet.proof(walletDelegationMessage(claims)), possession: social.possession(claims),
+    });
+
+    // 1. Create a public publication, a self-like, and a redundant unlike (projection_changed = false), plus a private bookmark & block
+    const pubId = randomUUID();
+    const r1 = await accounts.ingest(author.identity.userId, social.event(eventEnvelope.parse({
+      version: 1, domain: "kalki.social.v1", environment: "preprod", actor: author.profile.id,
+      delegationId: claims.id, seq: "1", type: "publication.create",
+      payload: { ...graphBody, publicationId: pubId }, clientCreatedAt: new Date().toISOString(),
+    })));
+    const r2 = await accounts.ingest(author.identity.userId, social.event(eventEnvelope.parse({
+      version: 1, domain: "kalki.social.v1", environment: "preprod", actor: author.profile.id,
+      delegationId: claims.id, seq: "2", type: "reaction.like",
+      payload: { publicationId: pubId }, clientCreatedAt: new Date().toISOString(),
+    })));
+    // Redundant unlike -> projectionChanged = false (excluded from outbox and batches)
+    const r3 = await accounts.ingest(author.identity.userId, social.event(eventEnvelope.parse({
+      version: 1, domain: "kalki.social.v1", environment: "preprod", actor: author.profile.id,
+      delegationId: claims.id, seq: "3", type: "reaction.unlike",
+      payload: { publicationId: pubId }, clientCreatedAt: new Date().toISOString(),
+    })));
+    expect(r3.changed).toBe(false);
+    // Private bookmark & block -> never enter social_events or batches
+    await setBookmark(db, author.identity.userId, pubId, true);
+    await setPreference(db, author.profile.id, "blocks", operator.profile.id, true);
+
+    const operatorCoin = { txHash: "11".repeat(32), index: 0, address: operator.wallet.address, value: { lovelace: 10_000_000n } };
+    let observed: AnchorChainTransaction | null = null;
+    const block = { hash: "77".repeat(32), height: 400, slot };
+    let tipHeight = 402;
+    const chain: AnchorProvider = {
+      tip: async () => ({ ...block, height: tipHeight }),
+      canonicalBlock: async (height) => ({ ...block, height }),
+      params: protocol,
+      coins: async () => [operatorCoin],
+      transactionWithMetadata: async () => observed,
+    };
+    const svc = anchorService(db, {
+      origin,
+      confirmationDepth: 3,
+      maxBatchSize: 100,
+      operatorCredentials: new Set([operator.wallet.hash]),
+      chain,
+    });
+
+    // Non-operator is rejected
+    await expect(svc.prepareBatch(author.identity, { signerAddress: author.wallet.address }))
+      .rejects.toMatchObject({ code: "OPERATOR_UNAUTHORIZED" });
+
+    // Prepare batch -> contains only r1 & r2 (not r3, bookmarks, or blocks)
+    const { batch, message } = await svc.prepareBatch(operator.identity, { signerAddress: operator.wallet.address });
+    expect(batch.eventCount).toBe(2);
+    const { manifest } = await svc.getBatchManifest(batch.id);
+    expect(manifest.leaves.map((l) => l.eventId)).toEqual([r1.eventId, r2.eventId]);
+
+    // In-flight batch prevents concurrent duplicate batching
+    await expect(svc.prepareBatch(operator.identity, { signerAddress: operator.wallet.address }))
+      .rejects.toMatchObject({ code: "ANCHOR_IN_FLIGHT" });
+
+    // Bind, reserve (cannot duplicate-reserve), submit, and confirm on Preprod
+    const { batch: bound } = await svc.bindBatch(operator.identity, batch.id, {
+      proof: operator.wallet.proof(message),
+      inputs: [{ txHash: operatorCoin.txHash, index: 0 }],
+    });
+    const witness = operator.wallet.witness(bound.anchorTransactionHash!);
+    const reservations = await Promise.allSettled([
+      svc.reserveBatch(operator.identity, batch.id, witness),
+      svc.reserveBatch(operator.identity, batch.id, witness),
+    ]);
+    expect(reservations.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    await expect(svc.markBatchSubmitted(operator.identity, batch.id, "ff".repeat(32)))
+      .rejects.toMatchObject({ code: "HASH_MISMATCH" });
+    await svc.markBatchSubmitted(operator.identity, batch.id, bound.anchorTransactionHash!);
+
+    observed = {
+      hash: bound.anchorTransactionHash!,
+      valid: true,
+      blockHash: block.hash,
+      blockHeight: block.height,
+      slot: block.slot,
+      fee: bound.fee!,
+      inputs: [operatorCoin],
+      outputs: [{ txHash: bound.anchorTransactionHash!, index: 0, address: operator.wallet.address, value: { lovelace: 9_000_000n } }],
+      metadataEntries: [{
+        label: ANCHOR_METADATA_LABEL,
+        data: buildAnchorChainMetadata({
+          batchId: batch.id, eventCount: 2, merkleRoot: batch.merkleRoot,
+          manifestDigest: batch.manifestDigest, previousBatchRoot: null,
+        }),
+      }],
+    };
+    await Promise.all([
+      svc.reconcileBatch(operator.identity, batch.id, true),
+      svc.reconcileBatch(operator.identity, batch.id, true),
+    ]);
+    const verifiedV1 = await svc.verifyPublicationCurrentVersion(pubId, { refreshOnchain: true });
+    expect(verifiedV1.overallStatus).toBe("anchored");
+    expect(verifyMerkleProof(verifiedV1.proof, { expectedRoot: batch.merkleRoot, canonicalEvent: verifiedV1.publicEvent?.canonical }).valid).toBe(true);
+
+    // Edit publication -> new v2 is NOT marked anchored while v1 stays in its confirmed batch
+    await accounts.ingest(author.identity.userId, social.event(eventEnvelope.parse({
+      version: 1, domain: "kalki.social.v1", environment: "preprod", actor: author.profile.id,
+      delegationId: claims.id, seq: "4", type: "publication.edit",
+      payload: { ...graphBody, content: "Edited v2", publicationId: pubId, expectedVersion: 1 },
+      clientCreatedAt: new Date().toISOString(),
+    })));
+    const mapAfterEdit = await publicationAnchorMap(db, [pubId]);
+    expect(mapAfterEdit.get(pubId)?.status).toBe("awaiting_anchor");
+    const verifiedV2 = await svc.verifyPublicationCurrentVersion(pubId, { refreshOnchain: true });
+    expect(verifiedV2.overallStatus).toBe("awaiting_anchor");
+
+    // Delete publication -> commitment-only proof without republishing deleted text
+    await accounts.ingest(author.identity.userId, social.event(eventEnvelope.parse({
+      version: 1, domain: "kalki.social.v1", environment: "preprod", actor: author.profile.id,
+      delegationId: claims.id, seq: "5", type: "publication.delete",
+      payload: { publicationId: pubId, expectedVersion: 2 }, clientCreatedAt: new Date().toISOString(),
+    })));
+    const deletedProof = await svc.verifyEventById(r1.eventId, { refreshOnchain: true });
+    expect(deletedProof.commitmentOnly).toBe(true);
+    expect(deletedProof.publicEvent).toBeUndefined();
+    expect(deletedProof.checks.merkleInclusionValid).toBe(true);
+
+    // Rollback on-chain -> reconciliation_required
+    observed = null;
+    tipHeight = 403;
+    const rolledBack = await svc.reconcileBatch(operator.identity, batch.id, true);
+    expect(rolledBack.batch.status).toBe("reconciliation_required");
+    await db.update(anchorBatchEvents).set({ active: false }).where(eq(anchorBatchEvents.batchId, batch.id));
+    await db.update(anchorBatches).set({ status: "failed" }).where(eq(anchorBatches.id, batch.id));
   }, 90_000);
 });

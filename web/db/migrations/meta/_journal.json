@@ -43,6 +43,13 @@
       "when": 1797158711718,
       "tag": "0005_cip68_onchain_profiles",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797169660081,
+      "tag": "0006_event_anchoring",
+      "breakpoints": true
     }
   ]
 }

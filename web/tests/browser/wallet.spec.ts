@@ -13,6 +13,8 @@ import type { AuthorizedDevice, DelegationClaims, PublicProfile, SignedEvent } f
 import { decodeSignedEvent, verifyDelegationCertificate, verifySocialEvent } from "@/lib/social-signing/verify";
 import { initialProfile } from "../fixtures/social";
 import type { PublicPublication } from "@/lib/publications/contracts";
+import { buildMerkleTree, generateMerkleProof } from "@/lib/anchors/merkle";
+import { canonicalJson } from "@/lib/social-signing/canonical";
 import { walletFixture } from "../fixtures/wallet";
 
 const payment = walletFixture();
@@ -1009,4 +1011,167 @@ test("mints a CIP-68 profile NFT, reconciles confirmation, syncs on-chain metada
   await expect(walletIdentity.getByRole("link", { name: policyId, exact: true })).toBeVisible();
   await expect(walletIdentity.getByRole("link", { name: userUnit, exact: true })).toBeVisible();
   expect(transactions).toEqual(["signTx", "submitTx", "signTx", "submitTx"]);
+});
+
+test("verifies Cardano-anchored publication proofs, leaves edits unanchored, and enforces admin anchor auth", async ({ page, request }) => {
+  // Unauthenticated / cross-origin admin anchor checks
+  expect((await request.get("/api/v1/admin/anchors/status")).status()).toBe(200);
+  expect(await (await request.get("/api/v1/admin/anchors/status")).json()).toMatchObject({ authorized: false });
+  expect((await request.post("/api/v1/admin/anchors/prepare", {
+    headers: { origin: "https://elsewhere.example" },
+    data: { signerAddress: payment.address },
+  })).status()).toBe(403);
+  expect((await request.post("/api/v1/admin/anchors/prepare", {
+    headers: { origin: "http://127.0.0.1:3012" },
+    data: { signerAddress: payment.address },
+  })).status()).toBe(401);
+
+  const now = new Date().toISOString();
+  const author = { id: randomUUID(), handle: "anchor_author", displayName: "Anchor Author" };
+  const pubId = randomUUID();
+  const editedPubId = randomUUID();
+  const batchId = randomUUID();
+  const txHash = "ab".repeat(32);
+  const canonical1 = canonicalJson({
+    actor: author.id,
+    clientCreatedAt: now,
+    delegationId: randomUUID(),
+    domain: "kalki.social.v1",
+    environment: "preprod",
+    payload: { attachments: [], content: "Anchored post v1", contentWarning: null, publicationId: pubId },
+    seq: "1",
+    type: "publication.create",
+    version: 1,
+  });
+  const eventId1 = hex.encode(blake2b(new TextEncoder().encode(canonical1), { dkLen: 32 }));
+  // Use SHA-256 eventId matching Merkletree
+  const { createHash } = await import("node:crypto");
+  const shaEvent1 = createHash("sha256").update(canonical1).digest("hex");
+  const shaEvent2 = createHash("sha256").update("edited-v2-event").digest("hex");
+  expect(eventId1).not.toBe(shaEvent1);
+  const tree = buildMerkleTree([shaEvent1]);
+  const proof1 = generateMerkleProof(tree, 0, { batchId, transactionHash: txHash });
+
+  const batchSummary = {
+    id: batchId,
+    protocolVersion: 1,
+    networkScope: "preprod",
+    merkleRoot: tree.root,
+    eventCount: 1,
+    manifestDigest: "cd".repeat(32),
+    previousBatchRoot: null,
+    metadataLabel: 4219707,
+    anchorSignerAddress: payment.address,
+    anchorSignerCredential: payment.hash,
+    anchorTransactionHash: txHash,
+    fee: "177381",
+    outputLovelace: "849070",
+    status: "confirmed",
+    confirmations: 3,
+    requiredConfirmations: 3,
+    blockHeight: 500,
+    blockHash: "ef".repeat(32),
+    createdAt: now,
+    submittedAt: now,
+    confirmedAt: now,
+  };
+
+  const anchoredPost: PublicPublication = {
+    id: pubId, author, parentId: null, rootId: null, depth: 0, version: 1,
+    createdAt: now, updatedAt: now, deleted: false, text: "Anchored post v1", contentWarning: null, media: [], replies: 0,
+    anchor: { eventId: shaEvent1, status: "anchored", batchId, transactionHash: txHash },
+  };
+  const editedPost: PublicPublication = {
+    id: editedPubId, author, parentId: null, rootId: null, depth: 0, version: 2,
+    createdAt: now, updatedAt: now, deleted: false, text: "Edited post v2", contentWarning: null, media: [], replies: 0,
+    anchor: { eventId: shaEvent2, status: "awaiting_anchor", batchId: null, transactionHash: null },
+  };
+
+  await page.route("**/api/v1/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname.slice("/api/v1/".length);
+    if (pathname === "feed") return route.fulfill({ json: { items: [anchoredPost, editedPost], nextCursor: null } });
+    if (pathname === "profiles") return route.fulfill({ json: { items: [] } });
+    if (pathname === `posts/${pubId}/verification`) {
+      return route.fulfill({ json: {
+        eventId: shaEvent1,
+        publicationId: pubId,
+        publicationVersion: 1,
+        isLatestVisibleVersion: true,
+        contentDisclosed: true,
+        commitmentOnly: false,
+        overallStatus: "anchored",
+        checks: {
+          eventSignatureValid: true,
+          delegationCertificateValid: true,
+          delegationCurrentlyActive: true,
+          delegationRevokedAt: null,
+          merkleInclusionValid: true,
+          anchorConfirmedOnchain: true,
+          onchainMetadataVerified: true,
+        },
+        limitations: ["A Merkle proof confirms commitment membership in an anchored batch, not that an event is the latest publication version."],
+        proof: proof1,
+        batch: batchSummary,
+        publicEvent: { canonical: canonical1, signature: "aa".repeat(64), publicKey: "bb".repeat(32), delegationId: randomUUID(), acceptedAt: now },
+      } });
+    }
+    if (pathname === `posts/${editedPubId}/verification`) {
+      return route.fulfill({ json: {
+        eventId: shaEvent2,
+        publicationId: editedPubId,
+        publicationVersion: 2,
+        isLatestVisibleVersion: true,
+        contentDisclosed: true,
+        commitmentOnly: false,
+        overallStatus: "awaiting_anchor",
+        checks: {
+          eventSignatureValid: true,
+          delegationCertificateValid: true,
+          delegationCurrentlyActive: true,
+          delegationRevokedAt: null,
+          merkleInclusionValid: null,
+          anchorConfirmedOnchain: null,
+          onchainMetadataVerified: null,
+        },
+        limitations: ["A Merkle proof confirms commitment membership in an anchored batch, not that an event is the latest publication version."],
+        proof: null,
+        batch: null,
+      } });
+    }
+    if (pathname === "anchors") return route.fulfill({ json: { batches: [batchSummary] } });
+    if (pathname === "admin/anchors/status") {
+      return route.fulfill({ json: { authorized: false, providerReady: false, operatorConfigured: false, maxBatchSize: 100, metadataLabel: 4219707, unanchoredCount: null, activeBatch: null } });
+    }
+    if (pathname === "anchors/verify-proof") {
+      return route.fulfill({ json: {
+        mathValid: true, canonicalMatchesEventId: null, computedLeafHash: proof1.leafHash, computedRoot: tree.root,
+        onchainVerified: true, batchStatus: "confirmed", transactionHash: txHash, error: null,
+      } });
+    }
+    return route.fulfill({ status: 404, json: {} });
+  });
+
+  await page.goto("/");
+  const anchoredCard = page.getByRole("article").filter({ hasText: "Anchored post v1" });
+  const editedCard = page.getByRole("article").filter({ hasText: "Edited post v2" });
+  await expect(anchoredCard.getByRole("button", { name: "Verify publication · Cardano-anchored" })).toBeVisible();
+  await expect(editedCard.getByRole("button", { name: "Verify publication · Awaiting blockchain anchor" })).toBeVisible();
+
+  await anchoredCard.getByRole("button", { name: "Verify publication · Cardano-anchored" }).click();
+  const dialog = page.getByRole("dialog", { name: "Verify publication authenticity" });
+  await expect(dialog.getByText("Browser Merkle check: Valid")).toBeVisible();
+  await expect(dialog.getByText(tree.root)).toBeVisible();
+  await expect(dialog.getByRole("link", { name: txHash })).toBeVisible();
+  await dialog.getByRole("button", { name: "Close" }).click();
+
+  await editedCard.getByRole("button", { name: "Verify publication · Awaiting blockchain anchor" }).click();
+  await expect(dialog.getByText("Not yet included in an anchor batch")).toBeVisible();
+  await dialog.getByRole("button", { name: "Close" }).click();
+
+  await page.goto("/proofs");
+  await expect(page.getByText(tree.root)).toBeVisible();
+  await page.getByLabel("Merkle proof JSON").fill(JSON.stringify(proof1));
+  await page.getByRole("button", { name: "Verify proof" }).click();
+  await expect(page.getByText("Local browser SHA-256 verification: Valid")).toBeVisible();
+  await expect(page.getByText("Confirmed on Cardano Preprod")).toBeVisible();
 });

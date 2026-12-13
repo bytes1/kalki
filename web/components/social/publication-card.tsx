@@ -16,6 +16,7 @@ import { PostComposer } from "./post-composer";
 import { EngagementControl } from "./engagement-control";
 import { PaymentAction } from "@/components/wallet/payment-dialog";
 import { paymentAmount } from "@/lib/payments/display";
+import { PublicationVerificationControl } from "./publication-verification";
 
 const unavailableActions = [
   { label: "Like", icon: Heart }, { label: "Repost", icon: Repeat2 }, { label: "Bookmark", icon: Bookmark },
@@ -105,6 +106,7 @@ export function PublicationCard({ publication }: { publication: PublicPublicatio
               disabled={!viewer} command={{ preference: "bookmarks" }}><Bookmark aria-hidden="true" /></EngagementControl>
           </div>}
           <ShareButton path={href} label="Share publication" iconOnly />
+          {!deleted && <PublicationVerificationControl publicationId={id} version={version} anchor={publication.anchor} />}
           {!deleted && <PaymentAction label="Tip" compact ownerId={author.id} target={{ handle: author.handle, publicationId: id, tip: true }} />}
           {!deleted && publication.confirmedAdaTips && publication.confirmedAdaTips !== "0" &&
             <span className="composer-status">{paymentAmount("lovelace", publication.confirmedAdaTips)} tipped</span>}

@@ -6,6 +6,7 @@ const routes = [
   ["/", "Home"], ["/explore", "Explore"], ["/communities", "Communities"],
   ["/notifications", "Notifications"], ["/messages", "Messages"],
   ["/bookmarks", "Bookmarks"], ["/profile", "Profile"], ["/wallet", "Wallet"],
+  ["/proofs", "Event Anchors & Proofs"],
   ["/settings", "Settings"], ["/trade", "Trade"], ["/perpetuals", "Perpetuals"],
   ["/predict", "Predict"], ["/leaderboard", "Leaderboard"],
 ] as const;

@@ -90,6 +90,12 @@ just build-on-chain
 
 Apply migration `0005` (`pnpm db:migrate` from `web/`), and configure the server-side Preprod provider (`CARDANO_NETWORK=preprod`, `CARDANO_PROVIDER=blockfrost`, `BLOCKFROST_PROJECT_ID`) in ignored `web/.env.local`. Both `blueprint/plutus.json` and the Preprod provider remain optional for ordinary social use. See [on-chain identity protocol](spec/onchain-identity.md) for validator parameters, CIP-68 datum layout, independent verification, and ownership transfer semantics.
 
+### Social event anchoring and proofs
+
+Public signed publications, edits, deletions, replies, quotes, likes, reposts, and follows can be batched into deterministic SHA-256 Merkle trees and anchored to Cardano Preprod under metadata label `4219707`. Open **Proofs** (`/proofs`) to inspect batches, download commitment-only manifests, or verify exported Merkle proof JSON locally in the browser and against Preprod. Click **Verify** on any publication card to inspect its Ed25519 signature, delegation certificate, Merkle inclusion proof, and Cardano confirmation status.
+
+Apply migration `0006` (`pnpm db:migrate` from `web/`), and set `ANCHOR_OPERATOR_CREDENTIALS` (comma-separated 56-hex BLAKE2b-224 operator credential hashes) in ignored `web/.env.local` to enable the authorized operator anchoring workflow on `/proofs`. See [event anchoring protocol](spec/event-anchoring.md) for the Merkle specification, test vectors, metadata schema, and trust limitations.
+
 ### Cardano scaffold in WSL
 
 Use WSL for the original Aiken, MeshJS, and native npm Yaci DevKit workflows below. The root `.env` remains the generated Cardano connection seam.
@@ -126,9 +132,9 @@ just test-integration
 
 ## Network
 
-The active network is controlled by a single variable — `CARDANO_NETWORK` in [`.env`](.env) — which every component reads at runtime. This project is generated for **preview**:
+The active network is controlled by a single variable — `CARDANO_NETWORK` in [`.env`](.env) — which every component reads at runtime. This project targets **preprod**:
 
 ```bash
-CARDANO_NETWORK=preview
+CARDANO_NETWORK=preprod
 ```
 To target a different network, edit that one line to `preview`, `preprod`, or `mainnet` and re-run your component's `just` task. Public networks also require a [Demeter](https://demeter.run) API key for that network (`DEMETER_API_KEY`) — set it alongside `CARDANO_NETWORK` in `.env`.

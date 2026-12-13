@@ -391,7 +391,7 @@ button:disabled { cursor: not-allowed; }
 .publication-header span, .publication-header time { color: var(--muted-foreground); font-size: .75rem; }
 .publication-body > p { margin: .4rem 0 .75rem; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 .publication-media { height: auto; border-radius: var(--radius); }
-.publication-actions { display: flex; max-width: 340px; justify-content: space-between; color: var(--muted-foreground); }
+.publication-actions { display: flex; flex-wrap: wrap; max-width: 100%; gap: .25rem .4rem; align-items: center; color: var(--muted-foreground); }
 
 .search-field { margin: 1.25rem 1.4rem 0; scroll-margin-top: 1rem; }
 .search-field > label { display: block; margin-bottom: .45rem; font-size: .83rem; font-weight: 720; }

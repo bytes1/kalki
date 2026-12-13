@@ -507,3 +507,68 @@ export const onchainProfileUpdates = pgTable("onchain_profile_updates", {
   check("onchain_profile_updates_version", sql`${t.targetVersion} >= 2`),
   check("onchain_profile_updates_tx_hash", sql`${t.txHash} ~ '^[a-f0-9]{64}$'`),
 ]);
+
+export const anchorBatchStatus = pgEnum("anchor_batch_status", [
+  "prepared", "awaiting_approval", "submission_uncertain", "submitted",
+  "included", "confirmed", "failed", "reconciliation_required",
+]);
+
+export const anchorBatches = pgTable("anchor_batches", {
+  id: uuid().primaryKey().defaultRandom(),
+  protocolVersion: integer("protocol_version").notNull().default(1),
+  networkScope: text("network_scope").$type<NetworkScope>().notNull().default("preprod"),
+  merkleRoot: text("merkle_root").notNull(),
+  eventCount: integer("event_count").notNull(),
+  manifestDigest: text("manifest_digest").notNull(),
+  previousBatchId: uuid("previous_batch_id"),
+  previousBatchRoot: text("previous_batch_root"),
+  metadataLabel: integer("metadata_label").notNull().default(4219707),
+  operatorUserId: uuid("operator_user_id").notNull().references(() => users.id, { onDelete: "restrict" }),
+  anchorSignerAddress: text("anchor_signer_address"),
+  anchorSignerCredential: text("anchor_signer_credential"),
+  signerMessage: text("signer_message"),
+  signerProof: jsonb("signer_proof"),
+  anchorTransactionHash: text("anchor_transaction_hash").unique(),
+  unsignedTx: text("unsigned_tx"),
+  fee: numeric({ precision: 20, scale: 0 }),
+  outputLovelace: numeric("output_lovelace", { precision: 20, scale: 0 }),
+  expiresSlot: integer("expires_slot"),
+  expiresAt: time("expires_at"),
+  status: anchorBatchStatus("status").notNull().default("prepared"),
+  confirmations: integer().notNull().default(0),
+  reconcileVersion: integer("reconcile_version").notNull().default(0),
+  createdAt: time("created_at").notNull().defaultNow(),
+  submittedAt: time("submitted_at"),
+  confirmedAt: time("confirmed_at"),
+  blockHeight: integer("block_height"),
+  blockHash: text("block_hash"),
+}, (t) => [
+  foreignKey({
+    name: "anchor_batches_prev_fk",
+    columns: [t.previousBatchId],
+    foreignColumns: [t.id],
+  }).onDelete("restrict"),
+  uniqueIndex("anchor_batches_inflight_unique")
+    .on(t.networkScope)
+    .where(sql`${t.status} not in ('confirmed', 'failed')`),
+  index("anchor_batches_list_idx").on(t.networkScope, t.createdAt.desc(), t.id.desc()),
+  check("anchor_batches_scope", sql`${t.networkScope} = 'preprod' and ${t.protocolVersion} = 1 and ${t.eventCount} between 1 and 100`),
+  check("anchor_batches_hashes", sql`${t.merkleRoot} ~ '^[a-f0-9]{64}$' and ${t.manifestDigest} ~ '^[a-f0-9]{64}$' and (${t.previousBatchRoot} is null or ${t.previousBatchRoot} ~ '^[a-f0-9]{64}$')`),
+  check("anchor_batches_signer_hash", sql`${t.anchorSignerCredential} is null or ${t.anchorSignerCredential} ~ '^[a-f0-9]{56}$'`),
+  check("anchor_batches_tx_hash", sql`${t.anchorTransactionHash} is null or ${t.anchorTransactionHash} ~ '^[a-f0-9]{64}$'`),
+]);
+
+export const anchorBatchEvents = pgTable("anchor_batch_events", {
+  batchId: uuid("batch_id").notNull().references(() => anchorBatches.id, { onDelete: "restrict" }),
+  eventId: text("event_id").notNull().references(() => socialEvents.id, { onDelete: "restrict" }),
+  leafIndex: integer("leaf_index").notNull(),
+  leafHash: text("leaf_hash").notNull(),
+  active: boolean().notNull().default(true),
+}, (t) => [
+  primaryKey({ columns: [t.batchId, t.leafIndex] }),
+  unique("anchor_batch_events_batch_event_unique").on(t.batchId, t.eventId),
+  uniqueIndex("anchor_batch_events_canonical_event_unique").on(t.eventId).where(sql`${t.active}`),
+  index("anchor_batch_events_event_idx").on(t.eventId),
+  check("anchor_batch_events_leaf_index", sql`${t.leafIndex} >= 0 and ${t.leafIndex} < 100`),
+  check("anchor_batch_events_leaf_hash", sql`${t.leafHash} ~ '^[a-f0-9]{64}$'`),
+]);

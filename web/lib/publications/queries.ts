@@ -7,6 +7,7 @@ import type { PublicationList, PublicationPage, PublicMedia, PublicPublication }
 import { encodeCursor, type PublicationCursor } from "./cursor";
 import { engagementColumns, publicAuthorFields, type Viewer } from "@/lib/social-graph/queries";
 import { timelineVisible, unblocked } from "@/lib/social-graph/policy";
+import { publicationAnchorMap } from "@/lib/anchors/service";
 
 const pageSize = 20;
 const children = alias(publications, "children");
@@ -70,11 +71,13 @@ async function present(db: AuthDatabase, rows: PublicRow[], viewer: Viewer | nul
       personalized ? timelineVisible(db, viewer?.profileId ?? null, publications.authorProfileId)
         : viewer ? unblocked(db, viewer.profileId, publications.authorProfileId) : undefined)) : [];
   const quotesById = new Map(previews.map((preview) => [preview.id, preview]));
+  const anchorsById = await publicationAnchorMap(db, ids);
   return rows.map(({ status, createdAt, updatedAt, text, contentWarning, quoteId, likes, repostCount, quotes,
     liked, reposted, bookmarked, followsAuthor, ...fields }) => ({
     ...fields, createdAt: createdAt.toISOString(), updatedAt: updatedAt.toISOString(), deleted: status === "tombstoned",
     text: status === "active" ? text : null, contentWarning: status === "active" ? contentWarning : null,
     media: grouped.get(fields.id) ?? [],
+    ...(status === "active" && anchorsById.has(fields.id) ? { anchor: anchorsById.get(fields.id) } : {}),
     ...(quoteId && status === "active" ? { quote: quotesById.get(quoteId) ?? null } : {}),
     engagement: { likes: status === "active" ? likes : 0, reposts: status === "active" ? repostCount : 0,
       quotes: status === "active" ? quotes : 0, viewer: viewer ? {

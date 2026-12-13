@@ -63,6 +63,7 @@ export type PublicationBody = z.infer<typeof publicationBody>;
 export type PublicMedia = AttachmentReference & { width: number; height: number };
 export type ReadyMedia = Pick<PublicMedia, "mediaId" | "cid" | "width" | "height">;
 export type PublicPublication = {
+  confirmedAdaTips?: string;
   id: string;
   author: { id: string; handle: string; displayName: string };
   parentId: string | null;

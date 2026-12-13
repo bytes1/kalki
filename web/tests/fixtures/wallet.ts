@@ -26,7 +26,10 @@ export function walletFixture(kind: "payment" | "stake" = "payment", network = 0
     if (overrides.keyId) coseKey.set(2, overrides.keyId);
     return { signature: hex.encode(overrides.tag ? new Uint8Array([0xd2, ...sign1]) : sign1), key: hex.encode(encode(coseKey)) };
   }
-  return { address, bytes, key, hash: hex.encode(hash), proof };
+  const witness = (bodyHash: string) => hex.encode(encode(new Map([[0,
+    [[key, new Uint8Array(sign(null, hex.decode(bodyHash), privateKey))]],
+  ]])));
+  return { address, bytes, key, hash: hex.encode(hash), proof, witness };
 }
 
 export const testAuthConfig = {

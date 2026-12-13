@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
-  bigint, boolean, check, foreignKey, index, integer, jsonb, pgEnum, pgTable, primaryKey,
+  bigint, boolean, check, foreignKey, index, integer, jsonb, numeric, pgEnum, pgTable, primaryKey,
   text, timestamp, unique, uniqueIndex, uuid,
 } from "drizzle-orm/pg-core";
 import type { NetworkScope } from "@/lib/cardano/network";
@@ -309,4 +309,201 @@ export const profileMutes = pgTable("profile_mutes", {
   primaryKey({ columns: [t.ownerId, t.targetId] }),
   check("profile_mutes_no_self", sql`${t.ownerId} <> ${t.targetId}`),
   index("profile_mutes_page_idx").on(t.ownerId, t.createdAt.desc(), t.targetId.desc()),
+]);
+
+export const paymentStatus = pgEnum("payment_status", [
+  "created", "awaiting_approval", "submission_uncertain", "submitted", "included", "confirmed",
+  "cancelled", "expired", "failed", "reconciliation_required",
+]);
+export const paymentType = pgEnum("payment_type", ["transfer", "publication_tip", "creator_tip", "payment_request"]);
+
+export const paymentDestinations = pgTable("payment_destinations", {
+  id: uuid().primaryKey().defaultRandom(),
+  profileId: uuid("profile_id").notNull().references(() => profiles.id),
+  network: text().notNull().default("preprod"),
+  address: text().notNull(),
+  credentialHash: text("credential_hash").notNull(),
+  evidence: jsonb().notNull(),
+  version: integer().notNull(),
+  verifiedAt: time("verified_at").notNull().defaultNow(),
+  disabledAt: time("disabled_at"),
+}, (t) => [
+  unique("payment_destination_version_unique").on(t.profileId, t.network, t.version),
+  uniqueIndex("payment_destination_active_unique").on(t.profileId, t.network).where(sql`${t.disabledAt} is null`),
+  check("payment_destination_network", sql`${t.network} = 'preprod'`),
+]);
+
+export const paymentChallenges = pgTable("payment_challenges", {
+  id: uuid().primaryKey(),
+  sessionId: uuid("session_id").notNull().references(() => sessions.id, { onDelete: "cascade" }),
+  profileId: uuid("profile_id").notNull().references(() => profiles.id),
+  identityAddress: text("identity_address").notNull(),
+  address: text().notNull(),
+  action: text().$type<"set" | "disable">().notNull(),
+  revision: text().notNull(),
+  message: text().notNull(),
+  expiresAt: time("expires_at").notNull(),
+  consumedAt: time("consumed_at"),
+}, (t) => [index("payment_challenge_expiry_idx").on(t.expiresAt)]);
+
+export const paymentRequests = pgTable("payment_requests", {
+  id: uuid().primaryKey().defaultRandom(),
+  token: text().notNull().unique(),
+  creatorProfileId: uuid("creator_profile_id").notNull().references(() => profiles.id),
+  destinationId: uuid("destination_id").notNull().references(() => paymentDestinations.id),
+  asset: text().notNull(),
+  amount: numeric({ precision: 20, scale: 0 }).notNull(),
+  description: text().notNull(),
+  expiresAt: time("expires_at").notNull(),
+  createdAt: time("created_at").notNull().defaultNow(),
+  fulfilledAt: time("fulfilled_at"),
+  cancelledAt: time("cancelled_at"),
+}, (t) => [check("payment_request_amount", sql`${t.amount} > 0`), index("payment_request_owner_idx").on(t.creatorProfileId, t.createdAt)]);
+
+export const paymentIntents = pgTable("payment_intents", {
+  id: uuid().primaryKey(),
+  senderUserId: uuid("sender_user_id").notNull().references(() => users.id),
+  senderProfileId: uuid("sender_profile_id").notNull().references(() => profiles.id),
+  senderAddress: text("sender_address").notNull(),
+  senderCredential: text("sender_credential").notNull(),
+  senderMessage: text("sender_message").notNull(),
+  senderProof: jsonb("sender_proof"),
+  recipientProfileId: uuid("recipient_profile_id").notNull().references(() => profiles.id),
+  destinationId: uuid("destination_id").notNull().references(() => paymentDestinations.id),
+  recipientAddress: text("recipient_address").notNull(),
+  type: paymentType().notNull(),
+  publicationId: uuid("publication_id").references(() => publications.id),
+  requestId: uuid("request_id").references(() => paymentRequests.id),
+  network: text().notNull().default("preprod"),
+  asset: text().notNull(),
+  amount: numeric({ precision: 20, scale: 0 }).notNull(),
+  minimumLovelace: numeric("minimum_lovelace", { precision: 20, scale: 0 }),
+  outputLovelace: numeric("output_lovelace", { precision: 20, scale: 0 }),
+  fee: numeric({ precision: 20, scale: 0 }),
+  txHash: text("tx_hash").unique(),
+  unsigned: text(),
+  expiresSlot: integer("expires_slot"),
+  status: paymentStatus().notNull().default("created"),
+  confirmations: integer().notNull().default(0),
+  reconcileVersion: integer("reconcile_version").notNull().default(0),
+  createdAt: time("created_at").notNull().defaultNow(),
+  expiresAt: time("expires_at").notNull(),
+  submittedAt: time("submitted_at"),
+  confirmedAt: time("confirmed_at"),
+}, (t) => [
+  check("payment_intent_scope", sql`${t.network} = 'preprod' and ${t.amount} > 0 and ${t.senderProfileId} <> ${t.recipientProfileId}`),
+  index("payment_sender_history_idx").on(t.senderUserId, t.createdAt.desc(), t.id.desc()),
+  index("payment_recipient_history_idx").on(t.recipientProfileId, t.createdAt.desc(), t.id.desc()),
+  index("payment_confirmed_tips_idx").on(t.publicationId, t.asset).where(sql`${t.status} = 'confirmed'`),
+  uniqueIndex("payment_request_open_intent_unique").on(t.requestId).where(sql`${t.requestId} is not null and ${t.status} not in ('failed', 'cancelled', 'expired')`),
+]);
+
+export const paymentReceipts = pgTable("payment_receipts", {
+  intentId: uuid("intent_id").primaryKey().references(() => paymentIntents.id),
+  network: text().notNull(),
+  txHash: text("tx_hash").notNull(),
+  outputIndex: integer("output_index").notNull(),
+  asset: text().notNull(),
+  amount: numeric({ precision: 20, scale: 0 }).notNull(),
+  recipientAddress: text("recipient_address").notNull(),
+  blockHash: text("block_hash").notNull(),
+  blockHeight: integer("block_height").notNull(),
+  confirmedAt: time("confirmed_at").notNull(),
+}, (t) => [unique("payment_receipts_output_unique").on(t.network, t.txHash, t.outputIndex)]);
+
+export const onchainProfileStatus = pgEnum("onchain_profile_status", [
+  "awaiting_approval", "submission_uncertain", "pending", "confirmed", "ownership_unverified", "failed",
+]);
+export const onchainUpdateStatus = pgEnum("onchain_update_status", [
+  "awaiting_approval", "submission_uncertain", "pending", "confirmed", "failed",
+]);
+
+export const onchainProfileChallenges = pgTable("onchain_profile_challenges", {
+  id: uuid().primaryKey(),
+  sessionId: uuid("session_id").notNull().references(() => sessions.id, { onDelete: "cascade" }),
+  profileId: uuid("profile_id").notNull().references(() => profiles.id, { onDelete: "restrict" }),
+  action: text().$type<"mint" | "update">().notNull(),
+  identityAddress: text("identity_address").notNull(),
+  ownerAddress: text("owner_address").notNull(),
+  ownerPaymentCredential: text("owner_payment_credential").notNull(),
+  message: text().notNull(),
+  expiresAt: time("expires_at").notNull(),
+  consumedAt: time("consumed_at"),
+}, (t) => [
+  index("onchain_profile_challenges_expiry_idx").on(t.expiresAt),
+  check("onchain_profile_challenges_action", sql`${t.action} in ('mint', 'update')`),
+  check("onchain_profile_challenges_cred_format", sql`${t.ownerPaymentCredential} ~ '^[a-f0-9]{56}$'`),
+]);
+
+export const onchainProfiles = pgTable("onchain_profiles", {
+  id: uuid().primaryKey().defaultRandom(),
+  profileId: uuid("profile_id").notNull().references(() => profiles.id, { onDelete: "restrict" }),
+  networkScope: text("network_scope").$type<NetworkScope>().notNull().default("preprod"),
+  policyId: text("policy_id").notNull(),
+  referenceAssetUnit: text("reference_asset_unit").notNull(),
+  userAssetUnit: text("user_asset_unit").notNull(),
+  metadataScriptHash: text("metadata_script_hash").notNull(),
+  metadataScriptAddress: text("metadata_script_address").notNull(),
+  seedTransactionHash: text("seed_transaction_hash").notNull(),
+  seedOutputIndex: integer("seed_output_index").notNull(),
+  ownerAddress: text("owner_address").notNull(),
+  ownerPaymentCredential: text("owner_payment_credential").notNull(),
+  ownerProof: jsonb("owner_proof").notNull(),
+  mintTransactionHash: text("mint_transaction_hash").notNull(),
+  unsignedTx: text("unsigned_tx"),
+  mintFee: numeric("mint_fee", { precision: 20, scale: 0 }).notNull(),
+  lockedLovelace: numeric("locked_lovelace", { precision: 20, scale: 0 }).notNull(),
+  userOutputLovelace: numeric("user_output_lovelace", { precision: 20, scale: 0 }).notNull(),
+  expiresSlot: integer("expires_slot").notNull(),
+  expiresAt: time("expires_at").notNull(),
+  metadataVersion: integer("metadata_version").notNull().default(1),
+  onchainMetadata: jsonb("onchain_metadata").notNull(),
+  referenceTxHash: text("reference_tx_hash"),
+  referenceOutputIndex: integer("reference_output_index"),
+  status: onchainProfileStatus("status").notNull().default("awaiting_approval"),
+  ownershipState: text("ownership_state").$type<"pending" | "verified" | "transferred" | "unverified">().notNull().default("pending"),
+  confirmations: integer().notNull().default(0),
+  blockHash: text("block_hash"),
+  blockHeight: integer("block_height"),
+  submittedAt: time("submitted_at"),
+  verifiedAt: time("verified_at"),
+  ownershipCheckedAt: time("ownership_checked_at"),
+  createdAt: time("created_at").notNull().defaultNow(),
+  updatedAt: time("updated_at").notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("onchain_profiles_active_unique").on(t.profileId, t.networkScope).where(sql`${t.status} <> 'failed'`),
+  unique("onchain_profiles_policy_unique").on(t.networkScope, t.policyId),
+  unique("onchain_profiles_mint_tx_unique").on(t.networkScope, t.mintTransactionHash),
+  index("onchain_profiles_profile_idx").on(t.profileId, t.networkScope),
+  check("onchain_profiles_network", sql`${t.networkScope} = 'preprod'`),
+  check("onchain_profiles_hashes", sql`${t.policyId} ~ '^[a-f0-9]{56}$' and ${t.metadataScriptHash} ~ '^[a-f0-9]{56}$' and ${t.ownerPaymentCredential} ~ '^[a-f0-9]{56}$' and ${t.seedTransactionHash} ~ '^[a-f0-9]{64}$' and ${t.mintTransactionHash} ~ '^[a-f0-9]{64}$'`),
+  check("onchain_profiles_units", sql`${t.referenceAssetUnit} ~ '^[a-f0-9]{120}$' and ${t.userAssetUnit} ~ '^[a-f0-9]{120}$'`),
+  check("onchain_profiles_version_positive", sql`${t.metadataVersion} >= 1 and ${t.seedOutputIndex} >= 0`),
+  check("onchain_profiles_ownership_state", sql`${t.ownershipState} in ('pending', 'verified', 'transferred', 'unverified')`),
+]);
+
+export const onchainProfileUpdates = pgTable("onchain_profile_updates", {
+  id: uuid().primaryKey().defaultRandom(),
+  onchainProfileId: uuid("onchain_profile_id").notNull().references(() => onchainProfiles.id, { onDelete: "restrict" }),
+  targetVersion: integer("target_version").notNull(),
+  ownerAddress: text("owner_address").notNull(),
+  txHash: text("tx_hash").notNull().unique(),
+  unsignedTx: text("unsigned_tx").notNull(),
+  fee: numeric({ precision: 20, scale: 0 }).notNull(),
+  lockedLovelace: numeric("locked_lovelace", { precision: 20, scale: 0 }).notNull(),
+  expiresSlot: integer("expires_slot").notNull(),
+  expiresAt: time("expires_at").notNull(),
+  metadataSnapshot: jsonb("metadata_snapshot").notNull(),
+  status: onchainUpdateStatus("status").notNull().default("awaiting_approval"),
+  confirmations: integer().notNull().default(0),
+  createdAt: time("created_at").notNull().defaultNow(),
+  submittedAt: time("submitted_at"),
+  confirmedAt: time("confirmed_at"),
+}, (t) => [
+  uniqueIndex("onchain_profile_updates_active_unique")
+    .on(t.onchainProfileId)
+    .where(sql`${t.status} not in ('confirmed', 'failed')`),
+  index("onchain_profile_updates_profile_idx").on(t.onchainProfileId, t.createdAt.desc()),
+  check("onchain_profile_updates_version", sql`${t.targetVersion} >= 2`),
+  check("onchain_profile_updates_tx_hash", sql`${t.txHash} ~ '^[a-f0-9]{64}$'`),
 ]);

@@ -18,6 +18,9 @@
   },
   "dependencies": {
     "@fontsource-variable/plus-jakarta-sans": "^5.3.1",
+    "@meshsdk/common": "2.0.1",
+    "@meshsdk/core-cst": "2.0.1",
+    "@meshsdk/transaction": "2.0.1",
     "@meshsdk/wallet": "^2.0.1",
     "@noble/curves": "2.5.0",
     "@noble/hashes": "^2.5.0",

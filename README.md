@@ -69,6 +69,27 @@ Use a publication card to like, repost, quote, or bookmark it. Follow profiles f
 
 The [social graph protocol](spec/social-graph.md) describes permission upgrades, visibility, transaction ordering, and pagination.
 
+### Cardano Preprod social payments
+
+From Wallet, enable receiving with a fresh wallet signature. Send testnet ADA or native assets to a username, tip in ADA from a profile or publication, or share a single-use payment request. Wallet history shows payments associated with Kalki.
+
+Configure the server-side Preprod provider in `web/.env.local` using `web/.env.example`, and apply migration `0004` with `pnpm db:migrate` from `web/`. Provider configuration is optional for social use. Blockfrost has announced its Preprod endpoint closes on December 30, 2026. [Provider announcement](https://blog.blockfrost.io/blockfrost-is-shutting-down/)
+
+The [social payments protocol](spec/social-payments.md) describes signing, destination changes, exact quantities, receipt verification and recovery.
+
+### CIP-68 on-chain profile identity
+
+From **Profile**, signed-in users can optionally mint a CIP-68 identity NFT pair on Cardano Preprod using their connected CIP-30 wallet. Minting creates a label-100 reference NFT locked at the Kalki metadata spending validator (`profile_metadata.ak`) and a transferable label-222 user NFT sent to the user's wallet under a one-shot parameterized policy (`profile_policy.ak`). Ordinary Neon profile editing stays gasless; use **Sync On-Chain Metadata** when you want to publish updated public metadata on-chain.
+
+Build and test the Aiken contracts in WSL to regenerate the shared CIP-57 blueprint (`blueprint/plutus.json`):
+
+```bash
+just test-on-chain
+just build-on-chain
+```
+
+Apply migration `0005` (`pnpm db:migrate` from `web/`), and configure the server-side Preprod provider (`CARDANO_NETWORK=preprod`, `CARDANO_PROVIDER=blockfrost`, `BLOCKFROST_PROJECT_ID`) in ignored `web/.env.local`. Both `blueprint/plutus.json` and the Preprod provider remain optional for ordinary social use. See [on-chain identity protocol](spec/onchain-identity.md) for validator parameters, CIP-68 datum layout, independent verification, and ownership transfer semantics.
+
 ### Cardano scaffold in WSL
 
 Use WSL for the original Aiken, MeshJS, and native npm Yaci DevKit workflows below. The root `.env` remains the generated Cardano connection seam.

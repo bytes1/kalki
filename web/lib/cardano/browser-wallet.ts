@@ -11,6 +11,9 @@ export type Cip30Wallet = {
   getRewardAddresses?(): Promise<string[]>;
   getBalance(): Promise<string>;
   signData(address: string, payload: string): Promise<WalletProof>;
+  getUtxos?(): Promise<string[] | null | undefined>;
+  signTx?(tx: string, partialSign?: boolean): Promise<string>;
+  submitTx?(tx: string): Promise<string>;
 };
 
 export type WalletSnapshot = {

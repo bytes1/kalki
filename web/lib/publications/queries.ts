@@ -29,6 +29,9 @@ function selectPublications(db: AuthDatabase, viewer: Viewer | null) {
     author: { id: profiles.id, handle: profiles.handle, displayName: profiles.displayName },
     text: publicationVersions.content, contentWarning: publicationVersions.contentWarning,
     ...engagementColumns(db, viewer),
+    confirmedAdaTips: sql<string>`coalesce((select sum(r.amount) from payment_intents p
+      join payment_receipts r on r.intent_id = p.id
+      where p.publication_id = ${publications.id} and p.status = 'confirmed' and r.asset = 'lovelace'), 0)::text`,
     replies: sql<number>`(select count(*) from ${publications} as ${sql.identifier("children")}
       where ${and(eq(children.parentId, publications.id), eq(children.visibility, "public"), eq(children.status, "active"))})`.mapWith(Number),
   }).from(publications).innerJoin(profiles, eq(profiles.id, publications.authorProfileId))

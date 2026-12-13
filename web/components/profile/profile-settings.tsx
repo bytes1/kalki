@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ProfilePanel } from "@/components/profile/profile-panel";
+import { OnchainProfilePanel } from "@/components/profile/onchain-profile-panel";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -236,6 +237,7 @@ function ManageProfile({ profile, session, onSave }: {
           </ul>}
           <Button size="sm" variant="ghost" disabled={busy} onClick={() => void run(refreshDevices)}>Refresh devices</Button>
         </section>
+        <OnchainProfilePanel profile={profile} />
         {error && <p role="alert" className="wallet-notice">{error}</p>}
         {message && <p role="status" className="wallet-notice">{message}</p>}
       </div>

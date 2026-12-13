@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowDownLeft, ArrowUpRight, Copy, FileText, WalletCards } from "lucide-react";
+import { Copy, WalletCards } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeading } from "@/components/shared/page-heading";
 import { EmptyState } from "@/components/shared/states";
@@ -11,6 +11,8 @@ import { featureFlags } from "@/lib/features";
 import { WalletAuthControls, WalletNotices } from "./wallet-auth-controls";
 import { useKalkiWallet } from "./wallet-provider";
 import { WalletTrigger } from "./wallet-trigger";
+import { WalletPayments } from "./wallet-payments";
+import { WalletIdentityPanel } from "./wallet-identity";
 
 const methods = [
   { label: "Passkey", feature: "smartAccounts" },
@@ -72,15 +74,8 @@ export function WalletPanel() {
             ))}
           </div>
         </section>
-        <section className="detail-panel">
-          <h2>Payments</h2>
-          <p>Payment actions are upcoming.</p>
-          <div className="action-row">
-            <Button size="sm" variant="outline" disabled={!featureFlags.payments}><ArrowUpRight aria-hidden="true" /> Send</Button>
-            <Button size="sm" variant="outline" disabled={!featureFlags.payments}><ArrowDownLeft aria-hidden="true" /> Receive request</Button>
-            <Button size="sm" variant="outline" disabled={!featureFlags.payments}><FileText aria-hidden="true" /> Payment requests</Button>
-          </div>
-        </section>
+        <WalletPayments />
+        <WalletIdentityPanel />
         <section className="detail-panel">
           <h2>Native assets</h2>
           {state.balance?.assets.length ? (
@@ -92,7 +87,6 @@ export function WalletPanel() {
               description={state.balance ? "The connected wallet reported no native assets." : "Connect a testnet wallet to view its native assets."} />
           )}
         </section>
-        <section className="detail-panel"><h2>Transaction history</h2><EmptyState compact title="History unavailable" description="Confirmed wallet activity will appear here in a later release." /></section>
       </div>
     </>
   );

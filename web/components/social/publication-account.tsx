@@ -10,16 +10,18 @@ const AccountContext = createContext<{
   profile: PublicProfile | null | undefined;
   profileError: boolean;
   mediaEnabled: boolean;
+  paymentsEnabled: boolean;
   revision: number;
   changed: () => void;
   accountKey: string | null;
-}>({ signedIn: false, profile: null, profileError: false, mediaEnabled: false, revision: 0, changed: () => {}, accountKey: null });
+}>({ signedIn: false, profile: null, profileError: false, mediaEnabled: false, paymentsEnabled: false, revision: 0, changed: () => {}, accountKey: null });
 
 export function PublicationAccount({ children }: { children: ReactNode }) {
   const { session } = useKalkiWallet();
   const key = session && session.verifiedAddress + ":" + session.expiresAt;
   const [snapshot, setSnapshot] = useState<{ key: string; profile: PublicProfile | null; failed: boolean }>();
   const [mediaEnabled, setMediaEnabled] = useState(false);
+  const [payments, setPayments] = useState<{ key: string; enabled: boolean }>();
   const [revision, setRevision] = useState(0);
 
   useEffect(() => {
@@ -33,6 +35,9 @@ export function PublicationAccount({ children }: { children: ReactNode }) {
     void requestSocial<{ enabled: boolean }>("media/config").then(({ enabled }) => {
       if (current) setMediaEnabled(enabled);
     }).catch(() => {});
+    void requestSocial<{ enabled: boolean }>("payments/config").then(({ enabled }) => {
+      if (current) setPayments({ key, enabled });
+    }).catch(() => {});
     return () => { current = false; };
   }, [key, revision]);
 
@@ -41,7 +46,7 @@ export function PublicationAccount({ children }: { children: ReactNode }) {
     accountKey: key || null,
     profile: snapshot?.key === key ? snapshot.profile : undefined,
     profileError: snapshot?.key === key && snapshot.failed,
-    mediaEnabled, revision, changed: () => setRevision((current) => current + 1),
+    mediaEnabled, paymentsEnabled: payments?.key === key && payments.enabled, revision, changed: () => setRevision((current) => current + 1),
   }}>{children}</AccountContext.Provider>;
 }
 

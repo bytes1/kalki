@@ -6,8 +6,14 @@ import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createDatabase } from "@/db";
 import {
-  authChallenges, delegations, media, publications, publicationMedia, publicationVersions, sessions, socialEvents, socialOutbox, users, wallets,
+  authChallenges, delegations, media, onchainProfiles, paymentIntents, paymentReceipts, paymentRequests, publications, publicationMedia, publicationVersions, sessions, socialEvents, socialOutbox, users, wallets,
 } from "@/db/schema";
+import { DEFAULT_V3_COST_MODEL_LIST } from "@meshsdk/common";
+import { toPlutusData } from "@meshsdk/core-cst";
+import { loadProfileBlueprint } from "@/lib/onchain-identity/blueprint";
+import { buildCip68ProfileDatum } from "@/lib/onchain-identity/datum";
+import type { OnchainProvider, ScriptChainTx, ScriptUtxo } from "@/lib/onchain-identity/provider";
+import { onchainIdentityService } from "@/lib/onchain-identity/service";
 import { digest, opaqueToken } from "@/lib/auth/challenge";
 import { createAuthService } from "@/lib/auth/service";
 import { eventEnvelope, registrationInput, socialScopes, walletDelegationMessage, type DelegationClaims, type SocialScope } from "@/lib/social-signing/contracts";
@@ -21,6 +27,11 @@ import { initialProfile, profileUpdate, socialKeyFixture } from "../fixtures/soc
 import { exerciseActivityCursor, exerciseGraph, graphAccount, graphBody } from "../fixtures/graph";
 import { profileGraph } from "@/lib/social-graph/queries";
 import { setPreference } from "@/lib/social-graph/preferences";
+import { createRequest, issueDestination, readRequest, verifyDestination } from "@/lib/payments/destinations";
+import { paymentService } from "@/lib/payments/service";
+import { inspectPayment } from "@/lib/payments/ledger";
+import type { ChainProvider, ChainTransaction } from "@/lib/payments/provider";
+import { paymentFixture, protocol, slot } from "../fixtures/payment";
 
 for (const path of [".env.local", ".env.test.local"]) {
   if (existsSync(path)) loadEnvFile(path);
@@ -47,6 +58,101 @@ describe.skipIf(!testUrl)("isolated Neon test branch", () => {
   });
 
   afterAll(async () => { await database?.pool.end(); });
+
+  async function paymentAccount(wallet = walletFixture()) {
+    const a = await attempt(wallet);
+    const { token } = await auth.verify(a.input, a.binding);
+    const identity = (await auth.lookup(token))!;
+    const service = socialService(database.db, testAuthConfig);
+    const profile = await service.register(identity.userId, { ...initialProfile, handle: "payer_" + randomUUID().slice(0, 8) });
+    return { wallet, profile, identity };
+  }
+
+  it("requires both a stake identity and receiving-key proof, consumes the challenge once and invalidates old requests", async () => {
+    const { db } = database;
+    const owner = await paymentAccount(walletFixture("stake"));
+    const intruder = await paymentAccount();
+    const receiving = walletFixture();
+    const origin = testAuthConfig.origin;
+    await expect(issueDestination(db, owner.identity, origin, { action: "set", address: walletFixture("payment", 1).address }))
+      .rejects.toMatchObject({ code: "INVALID_PAYMENT_ADDRESS" });
+    const challenge = await issueDestination(db, owner.identity, origin, { action: "set", address: receiving.address });
+    const proofs = { id: challenge.id, identity: owner.wallet.proof(challenge.message), payment: receiving.proof(challenge.message) };
+    await expect(verifyDestination(db, intruder.identity, origin, proofs)).rejects.toMatchObject({ code: "DESTINATION_PROOF_INVALID" });
+    await expect(verifyDestination(db, owner.identity, origin, { id: challenge.id, identity: proofs.identity }))
+      .rejects.toMatchObject({ code: "DESTINATION_PROOF_INVALID" });
+    const result = await Promise.allSettled([verifyDestination(db, owner.identity, origin, proofs), verifyDestination(db, owner.identity, origin, proofs)]);
+    expect(result.filter((entry) => entry.status === "fulfilled")).toHaveLength(1);
+    const request = await createRequest(db, owner.identity, { asset: "lovelace", amount: "2000000", description: "Fixture", minutes: 5 });
+    expect(await readRequest(db, request.token)).toMatchObject({ amount: "2000000", recipient: { address: receiving.address } });
+    await db.update(paymentRequests).set({ expiresAt: new Date(0) }).where(eq(paymentRequests.token, request.token));
+    await expect(readRequest(db, request.token)).rejects.toMatchObject({ code: "REQUEST_UNAVAILABLE" });
+    const replacement = await createRequest(db, owner.identity, { asset: "lovelace", amount: "2000000", description: "Fixture", minutes: 5 });
+    const disable = await issueDestination(db, owner.identity, origin, { action: "disable" });
+    await expect(verifyDestination(db, owner.identity, origin, { id: disable.id, identity: owner.wallet.proof(disable.message) }))
+      .resolves.toEqual({ destination: null });
+    await expect(readRequest(db, replacement.token)).rejects.toMatchObject({ code: "REQUEST_UNAVAILABLE" });
+  }, 90_000);
+
+  it("binds one wallet submission, verifies and reconciles a private receipt, and counts confirmed ADA tips only", async () => {
+    const { db } = database;
+    const { sender, coin } = paymentFixture();
+    const [payer, payee, bystander] = await Promise.all([paymentAccount(sender), paymentAccount(), paymentAccount()]);
+    const origin = testAuthConfig.origin;
+    const verification = await issueDestination(db, payee.identity, origin, { action: "set", address: payee.wallet.address });
+    const { destination } = await verifyDestination(db, payee.identity, origin, { id: verification.id, identity: payee.wallet.proof(verification.message) });
+    const accounts = socialService(db, testAuthConfig);
+    const social = socialKeyFixture();
+    const { claims } = await accounts.issue(payee.identity, { deviceId: randomUUID(), label: "Payment fixture", publicKey: social.publicKey, scopes: [...socialScopes], replaces: null });
+    await accounts.complete(payee.identity, { challengeId: claims.id, ...payee.wallet.proof(walletDelegationMessage(claims)), possession: social.possession(claims) });
+    const publicationId = randomUUID();
+    await accounts.ingest(payee.identity.userId, social.event(eventEnvelope.parse({ version: 1, domain: "kalki.social.v1", environment: "preprod",
+      actor: payee.profile.id, delegationId: claims.id, seq: "1", type: "publication.create", payload: { ...graphBody, publicationId },
+      clientCreatedAt: new Date().toISOString(),
+    })));
+    let observed: ChainTransaction | null = null;
+    const block = { hash: "80".repeat(32), height: 200, slot };
+    let head = 201;
+    const chain: ChainProvider = { coins: async () => [coin], params: protocol, tip: async () => ({ ...block, height: head }),
+      transaction: async () => observed, canonicalBlock: async () => block };
+    const service = paymentService(db, chain, 3);
+    const data = { type: "publication_tip" as const, id: randomUUID(), sender: payer.wallet.address, publicationId,
+      destinationId: destination!.destinationId, asset: "lovelace", amount: "2000000" };
+    const { message } = await service.create(payer.identity, origin, data);
+    await expect(service.create(payer.identity, origin, data)).resolves.toMatchObject({ intent: { id: data.id } });
+    await expect(service.read(bystander.identity.userId, data.id)).rejects.toMatchObject({ code: "PAYMENT_NOT_FOUND" });
+    const inputs = [{ txHash: coin.txHash, index: coin.index }];
+    await expect(service.bind(payer.identity.userId, data.id, { proof: payee.wallet.proof(message), inputs }))
+      .rejects.toMatchObject({ code: "FUNDING_PROOF_INVALID" });
+    const { intent, unsigned } = await service.bind(payer.identity.userId, data.id, { proof: payer.wallet.proof(message), inputs });
+    const hash = intent.hash!;
+    const witness = payer.wallet.witness(hash);
+    const reservations = await Promise.allSettled([service.reserveSubmission(payer.identity.userId, data.id, witness),
+      service.reserveSubmission(payer.identity.userId, data.id, witness)]);
+    expect(reservations.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    await expect(service.submittedHash(payer.identity.userId, data.id, "ff".repeat(32))).rejects.toMatchObject({ code: "HASH_MISMATCH" });
+    await service.submittedHash(payer.identity.userId, data.id, hash);
+    await expect(service.reconcile(payer.identity.userId, data.id)).resolves.toMatchObject({ intent: { status: "submitted" } });
+    expect((await findPublication(db, publicationId))?.confirmedAdaTips).toBe("0");
+    const parsed = inspectPayment(unsigned!, { sender: payer.wallet.address, recipient: payee.wallet.address,
+      asset: data.asset, amount: data.amount, outputLovelace: intent.outputLovelace! });
+    observed = { hash, valid: true, blockHeight: block.height, blockHash: block.hash, slot, fee: intent.fee!,
+      inputs: [coin], outputs: parsed.outputs.map((output, index) => ({ ...output, index, txHash: hash })) };
+    await expect(service.reconcile(payer.identity.userId, data.id)).resolves.toMatchObject({ intent: { status: "included", confirmations: 2 } });
+    head = 202;
+    await Promise.all([service.reconcile(payer.identity.userId, data.id), service.reconcile(payer.identity.userId, data.id)]);
+    const [receipt] = await db.select().from(paymentReceipts).where(eq(paymentReceipts.intentId, data.id));
+    expect(receipt).toMatchObject({ txHash: hash, outputIndex: parsed.outputIndex, amount: data.amount });
+    const { intent: duplicate } = await service.create(payer.identity, origin, { ...data, id: randomUUID() });
+    await expect(db.insert(paymentReceipts).values({ ...receipt, intentId: duplicate.id }).onConflictDoNothing().returning()).resolves.toEqual([]);
+    expect((await findPublication(db, publicationId))?.confirmedAdaTips).toBe("2000000");
+    expect((await service.history(bystander.identity)).items).toEqual([]);
+    expect((await service.history(payee.identity)).items[0]).toMatchObject({ id: data.id, status: "confirmed", outgoing: false });
+    observed = null;
+    await service.reconcile(payer.identity.userId, data.id);
+    expect((await findPublication(db, publicationId))?.confirmedAdaTips).toBe("0");
+    expect((await db.select().from(paymentIntents).where(eq(paymentIntents.id, data.id)))[0].status).toBe("reconciliation_required");
+  }, 120_000);
 
   it("persists engagement, quote history, private preferences and chronological following activity", async () => {
     await exerciseGraph(database.db);
@@ -455,4 +561,114 @@ describe.skipIf(!testUrl)("isolated Neon test branch", () => {
     const feed = await publicFeed(database.db, null);
     expect(feed.items.length).toBeLessThanOrEqual(20);
   });
+
+  it("enforces one canonical CIP-68 profile, reconciles ambiguous submissions, updates metadata, and drops badge on transfer", async () => {
+    const { db } = database;
+    const blueprint = loadProfileBlueprint();
+    expect(blueprint).not.toBeNull();
+    const owner = await paymentAccount();
+    const intruder = await paymentAccount();
+    const buyer = walletFixture();
+    const origin = testAuthConfig.origin;
+    const seedUtxo: ScriptUtxo = {
+      txHash: "11".repeat(32), index: 0, address: owner.wallet.address, value: { lovelace: 20_000_000n },
+      inlineDatum: null, dataHash: null, referenceScriptHash: null, collateral: false, reference: false,
+    };
+    const collUtxo: ScriptUtxo = {
+      txHash: "22".repeat(32), index: 0, address: owner.wallet.address, value: { lovelace: 5_000_000n },
+      inlineDatum: null, dataHash: null, referenceScriptHash: null, collateral: false, reference: false,
+    };
+    const feeUtxo: ScriptUtxo = {
+      txHash: "33".repeat(32), index: 0, address: owner.wallet.address, value: { lovelace: 10_000_000n },
+      inlineDatum: null, dataHash: null, referenceScriptHash: null, collateral: false, reference: false,
+    };
+    const protocolBundle = {
+      params: {
+        epoch: 240, minFeeA: 44, minFeeB: 155381, maxTxSize: 16384, maxValSize: 5000, coinsPerUtxoSize: 4310,
+        maxBlockSize: 90112, maxBlockHeaderSize: 1100, keyDeposit: 2000000, poolDeposit: 500000000, decentralisation: 0,
+        minPoolCost: "170000000", priceMem: 0.0577, priceStep: 0.0000721, maxTxExMem: "14000000", maxTxExSteps: "10000000000",
+        maxBlockExMem: "62000000", maxBlockExSteps: "20000000000", collateralPercent: 150, maxCollateralInputs: 3, minFeeRefScriptCostPerByte: 15,
+      },
+      costModels: [[], [], DEFAULT_V3_COST_MODEL_LIST],
+    };
+    const headHeight = 300;
+    const blockHash = "77".repeat(32);
+    const txs = new Map<string, ScriptChainTx>();
+    let liveRefUtxo: ScriptUtxo | null = null;
+    let userHolderAddress = owner.wallet.address;
+    let walletUtxos: ScriptUtxo[] = [seedUtxo, collUtxo, feeUtxo];
+    const chain: OnchainProvider = {
+      tip: async () => ({ hash: "88".repeat(32), height: headHeight, slot }),
+      canonicalBlock: async (height) => ({ hash: blockHash, height, slot: slot - 5 }),
+      scriptParams: async () => protocolBundle,
+      addressUtxos: async (address) => address === owner.wallet.address ? walletUtxos : [],
+      assetUtxos: async () => liveRefUtxo ? [liveRefUtxo] : [],
+      assetHolders: async (unit) => {
+        if (liveRefUtxo && liveRefUtxo.value[unit] === 1n) return [{ address: blueprint!.metadataScriptAddress, quantity: 1n }];
+        return [{ address: userHolderAddress, quantity: 1n }];
+      },
+      transaction: async (hash) => txs.get(hash) ?? null,
+    };
+    const svc = onchainIdentityService(db, { origin, confirmationDepth: 3, chain, blueprint });
+
+    const { challenge } = await svc.issueChallenge(owner.identity, { action: "mint", ownerAddress: owner.wallet.address });
+    await expect(svc.prepareMint(intruder.identity, {
+      challengeId: challenge.id, identity: intruder.wallet.proof(challenge.message),
+      seed: { txHash: seedUtxo.txHash, index: 0 }, inputs: [{ txHash: seedUtxo.txHash, index: 0 }],
+      collateral: { txHash: collUtxo.txHash, index: 0 },
+    })).rejects.toMatchObject({ code: "OWNER_PROOF_INVALID" });
+
+    const req = {
+      challengeId: challenge.id, identity: owner.wallet.proof(challenge.message),
+      seed: { txHash: seedUtxo.txHash, index: 0 }, inputs: [{ txHash: seedUtxo.txHash, index: 0 }],
+      collateral: { txHash: collUtxo.txHash, index: 0 },
+    };
+    const [r1, r2] = await Promise.allSettled([svc.prepareMint(owner.identity, req), svc.prepareMint(owner.identity, req)]);
+    expect([r1, r2].filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const prepared = (r1.status === "fulfilled" ? r1.value : (r2 as PromiseFulfilledResult<Awaited<ReturnType<typeof svc.prepareMint>>>).value).registration;
+
+    await expect(svc.issueChallenge(owner.identity, { action: "mint", ownerAddress: owner.wallet.address }))
+      .rejects.toMatchObject({ code: "ONCHAIN_PROFILE_EXISTS" });
+
+    const witness = owner.wallet.witness(prepared.mintTransactionHash);
+    await expect(svc.reserveMint(owner.identity.userId, intruder.wallet.witness(prepared.mintTransactionHash)))
+      .rejects.toMatchObject({ code: "INVALID_WITNESS" });
+    await svc.reserveMint(owner.identity.userId, witness);
+    await expect(svc.cancelMint(owner.identity.userId)).rejects.toMatchObject({ code: "MINT_STATE" });
+    await svc.markMintSubmitted(owner.identity.userId, prepared.mintTransactionHash);
+
+    const datum1 = toPlutusData(buildCip68ProfileDatum({
+      policyId: prepared.policyId, ownerPaymentCredential: owner.wallet.hash, metadata: prepared.onchainMetadata,
+    })).toCbor();
+    liveRefUtxo = {
+      txHash: prepared.mintTransactionHash, index: 0, address: blueprint!.metadataScriptAddress,
+      value: { lovelace: BigInt(prepared.lockedLovelace), [prepared.referenceAssetUnit]: 1n },
+      inlineDatum: datum1, dataHash: null, referenceScriptHash: null, collateral: false, reference: false,
+    };
+    const userNftUtxo: ScriptUtxo = {
+      txHash: prepared.mintTransactionHash, index: 1, address: owner.wallet.address,
+      value: { lovelace: BigInt(prepared.userOutputLovelace), [prepared.userAssetUnit]: 1n },
+      inlineDatum: null, dataHash: null, referenceScriptHash: null, collateral: false, reference: false,
+    };
+    walletUtxos = [userNftUtxo, collUtxo, feeUtxo];
+    txs.set(prepared.mintTransactionHash, {
+      hash: prepared.mintTransactionHash, validContract: true, blockHash, blockHeight: 298, slot: slot - 5,
+      fee: prepared.mintFee, inputs: [seedUtxo], outputs: [liveRefUtxo, userNftUtxo],
+    });
+    const confirmed = await svc.reconcileOwn(owner.identity.userId);
+    expect(confirmed.registration).toMatchObject({ status: "confirmed", ownershipState: "verified", badgeVerified: true });
+
+    // Transfer 222 user NFT -> verified badge removed immediately!
+    userHolderAddress = buyer.address;
+    const afterTransfer = await svc.publicIdentity(owner.profile.handle, { forceFresh: true });
+    expect(afterTransfer).toMatchObject({ status: "ownership_unverified", ownershipState: "transferred", badgeVerified: false });
+
+    // Provider unavailable -> stale/unverified instead of claiming verified ownership
+    userHolderAddress = owner.wallet.address;
+    await svc.reconcileOwn(owner.identity.userId);
+    await db.update(onchainProfiles).set({ ownershipCheckedAt: new Date(0) }).where(eq(onchainProfiles.id, prepared.id));
+    const offlineSvc = onchainIdentityService(db, { origin, confirmationDepth: 3, chain: null, blueprint });
+    const staleView = await offlineSvc.publicIdentity(owner.profile.handle, { forceFresh: false });
+    expect(staleView).toMatchObject({ stale: true, badgeVerified: false, status: "ownership_unverified" });
+  }, 90_000);
 });

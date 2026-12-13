@@ -11,6 +11,15 @@ importers:
       '@fontsource-variable/plus-jakarta-sans':
         specifier: ^5.3.1
         version: 5.3.1
+      '@meshsdk/common':
+        specifier: 2.0.1
+        version: 2.0.1
+      '@meshsdk/core-cst':
+        specifier: 2.0.1
+        version: 2.0.1(@harmoniclabs/bytestring@1.0.0)(@harmoniclabs/crypto@0.2.5)
+      '@meshsdk/transaction':
+        specifier: 2.0.1
+        version: 2.0.1(@harmoniclabs/bytestring@1.0.0)(@harmoniclabs/crypto@0.2.5)
       '@meshsdk/wallet':
         specifier: ^2.0.1
         version: 2.0.1(@harmoniclabs/bytestring@1.0.0)(@harmoniclabs/crypto@0.2.5)

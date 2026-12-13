@@ -8,7 +8,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { FeedPublications } from "@/components/social/home-feed";
 import { PublicationList } from "@/components/social/publication-list";
 import { ProfileGraphControls } from "./profile-graph";
-import { featureFlags } from "@/lib/features";
+import { OnchainIdentityBadge } from "./onchain-identity-badge";
+import { PaymentAction } from "@/components/wallet/payment-dialog";
+import type { PublicOnchainIdentity } from "@/lib/onchain-identity/contracts";
 import type { FeedItem, SocialProfile } from "@/lib/social";
 
 const tabs = [
@@ -18,11 +20,12 @@ const tabs = [
   { key: "reposts", label: "Reposts", icon: MessageCircle, empty: "No reposts yet" },
 ] as const;
 
-export function ProfilePanel({ profile, profileId, content, showPublications = false }: {
+export function ProfilePanel({ profile, profileId, content, showPublications = false, onchainIdentity }: {
   profile?: SocialProfile;
   profileId?: string;
   content?: Partial<Record<(typeof tabs)[number]["key"], readonly FeedItem[]>>;
   showPublications?: boolean;
+  onchainIdentity?: PublicOnchainIdentity | null;
 }) {
   const website = profile?.website && URL.canParse(profile.website) ? new URL(profile.website) : null;
   const webLink = website && (website.protocol === "https:" || website.protocol === "http:") ? website : null;
@@ -58,9 +61,10 @@ export function ProfilePanel({ profile, profileId, content, showPublications = f
               {profile.followers !== undefined && <span><strong>{profile.followers}</strong> Followers</span>}
             </div>
             <div className="action-row">
-              <Button size="sm" variant="outline" disabled={!featureFlags.payments}>Send (upcoming)</Button>
-              <Button size="sm" variant="outline" disabled={!featureFlags.tipping}>Tip (upcoming)</Button>
+              <PaymentAction label="Send" target={{ handle: profile.handle }} ownerId={profileId} />
+              <PaymentAction label="Tip Creator" target={{ handle: profile.handle, tip: true }} ownerId={profileId} />
             </div>
+            {profileId && <OnchainIdentityBadge handle={profile.handle} initial={onchainIdentity} />}
             {profileId && <ProfileGraphControls id={profileId} handle={profile.handle} />}
           </>
         )}

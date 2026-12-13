@@ -14,6 +14,8 @@ import { usePublicationAccount } from "./publication-account";
 import { PublicationImage } from "./publication-media";
 import { PostComposer } from "./post-composer";
 import { EngagementControl } from "./engagement-control";
+import { PaymentAction } from "@/components/wallet/payment-dialog";
+import { paymentAmount } from "@/lib/payments/display";
 
 const unavailableActions = [
   { label: "Like", icon: Heart }, { label: "Repost", icon: Repeat2 }, { label: "Bookmark", icon: Bookmark },
@@ -103,6 +105,9 @@ export function PublicationCard({ publication }: { publication: PublicPublicatio
               disabled={!viewer} command={{ preference: "bookmarks" }}><Bookmark aria-hidden="true" /></EngagementControl>
           </div>}
           <ShareButton path={href} label="Share publication" iconOnly />
+          {!deleted && <PaymentAction label="Tip" compact ownerId={author.id} target={{ handle: author.handle, publicationId: id, tip: true }} />}
+          {!deleted && publication.confirmedAdaTips && publication.confirmedAdaTips !== "0" &&
+            <span className="composer-status">{paymentAmount("lovelace", publication.confirmedAdaTips)} tipped</span>}
         </div>
       </div>
       {profile && !deleted && <Sheet open={Boolean(action)} onOpenChange={(open) => { if (!open) setAction(null); }}>

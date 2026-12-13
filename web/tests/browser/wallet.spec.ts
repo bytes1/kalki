@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { hex } from "@scure/base";
 import { encode } from "cborg";
+import { blake2b } from "@noble/hashes/blake2.js";
 import { mkdir } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -20,8 +21,12 @@ const alternate = walletFixture();
 const mainnet = walletFixture("payment", 1);
 const challengeId = "5ac995f2-3e6d-4f9a-804d-eef51d145124";
 const message = "Sign in to Kalki\nBrowser fixture with exact UTF-8 · Kalki";
+const inputHash = "c2".repeat(32);
 
-async function injectWallet(page: Page, options: { network?: number; decline?: boolean; rejectConnection?: boolean } = {}) {
+async function injectWallet(page: Page, options: {
+  network?: number; decline?: boolean; rejectConnection?: boolean; rejectPayment?: boolean;
+  utxos?: string[]; signTx?: (tx: string) => string; submitTx?: (tx: string) => string;
+} = {}) {
   const network = options.network ?? 0;
   const nativeIdentifier = new Uint8Array(28).fill(17);
   const encoded = hex.encode(encode([5_123_456n, new Map([[nativeIdentifier, new Map([[new Uint8Array([65, 66]), 9007199254740999n]])]])]));
@@ -33,7 +38,12 @@ async function injectWallet(page: Page, options: { network?: number; decline?: b
     signed.push(raw);
     return selected.proof(Buffer.from(payload, "hex").toString("utf8"));
   });
-  await page.exposeFunction("fixtureTransaction", (action: string) => transactions.push(action));
+  await page.exposeFunction("fixtureTransaction", (action: string, payload?: string) => {
+    transactions.push(action);
+    if (action === "signTx" && options.signTx) return options.signTx(payload ?? "");
+    if (action === "submitTx" && options.submitTx) return options.submitTx(payload ?? "");
+    return "";
+  });
   await page.addInitScript((input) => {
     const controls = { network: input.network, payment: input.payment, rewards: input.rewards, decline: input.decline };
     window.addEventListener("fixture-wallet-change", (event) => {
@@ -41,7 +51,7 @@ async function injectWallet(page: Page, options: { network?: number; decline?: b
     });
     const bridge = window as typeof window & {
       fixtureSignData: (address: string, payload: string) => Promise<unknown>;
-      fixtureTransaction: (action: string) => Promise<unknown>;
+      fixtureTransaction: (action: string, payload?: string) => Promise<string>;
     };
     Object.defineProperty(window, "cardano", {
       value: {
@@ -59,8 +69,13 @@ async function injectWallet(page: Page, options: { network?: number; decline?: b
                 if (controls.decline) throw { code: 3, info: "Fixture declines signature" };
                 return bridge.fixtureSignData(raw, payload);
               },
-              signTx: async () => bridge.fixtureTransaction("signTx"),
-              submitTx: async () => bridge.fixtureTransaction("submitTx"),
+              getUtxos: async () => input.utxos,
+              signTx: async (tx: string) => {
+                const res = await bridge.fixtureTransaction("signTx", tx);
+                if (input.rejectPayment) throw { code: 2, info: "Fixture declines payment" };
+                return res;
+              },
+              submitTx: async (tx: string) => bridge.fixtureTransaction("submitTx", tx),
             };
           },
         },
@@ -68,6 +83,8 @@ async function injectWallet(page: Page, options: { network?: number; decline?: b
     });
   }, {
     network, encoded, decline: !!options.decline, rejectConnection: !!options.rejectConnection,
+    rejectPayment: !!options.rejectPayment,
+    utxos: options.utxos ?? [hex.encode(encode([[hex.decode(inputHash), 0], [payment.bytes, 5_123_456]]))],
     payment: hex.encode((network === 0 ? payment : mainnet).bytes),
     rewards: network === 0 ? [hex.encode(stake.bytes)] : [],
   });
@@ -258,7 +275,8 @@ test("onboards, signs profile edits with a non-extractable key, recovers a retry
   await page.route("**/api/v1/**", async (route) => {
     const pathname = new URL(route.request().url()).pathname;
     const method = route.request().method();
-    if (pathname.endsWith("/media/config")) return route.fulfill({ json: { enabled: false } });
+    if (/\/(media|payments|onchain-profile)\/config$/.test(pathname)) return route.fulfill({ json: { enabled: false, blueprintReady: false, providerReady: false, confirmations: null, metadataScriptAddress: null, metadataScriptHash: null } });
+    if (pathname === "/api/v1/onchain-profile") return route.fulfill({ json: { registration: null } });
     if (pathname === "/api/v1/profiles") return route.fulfill({ json: { items: [] } });
     if (pathname.endsWith("/me/profile")) {
       if (method === "POST") {
@@ -405,6 +423,9 @@ test("upgrades a profile key, safely retries a signed publication, and edits and
     const method = route.request().method();
     if (pathname.endsWith("/me/profile")) return route.fulfill({ json: { profile } });
     if (pathname.endsWith("/media/config")) return route.fulfill({ json: { enabled: allowMedia } });
+    if (pathname.endsWith("/payments/config")) return route.fulfill({ json: { enabled: false } });
+    if (pathname.endsWith("/onchain-profile/config")) return route.fulfill({ json: { enabled: false, blueprintReady: false, providerReady: false, confirmations: null, metadataScriptAddress: null, metadataScriptHash: null } });
+    if (pathname.endsWith("/onchain-profile")) return route.fulfill({ json: { registration: null } });
     if (pathname === "/api/v1/profiles") return route.fulfill({ json: { items: [] } });
     if (pathname.endsWith("/media/upload")) {
       uploads++;
@@ -544,6 +565,78 @@ test("the credential-free publication APIs report the unavailable database and m
   expect(await (await request.get("/api/v1/media/config")).json()).toEqual({ enabled: false });
 });
 
+test("payments and request links fail closed when Preprod is unconfigured", async ({ request, page }) => {
+  test.skip(process.env.KALKI_EXPECT_NO_DB !== "1", "This check requires an intentionally unconfigured application.");
+  expect(await (await request.get("/api/v1/payments/config")).json()).toEqual({ enabled: false, confirmations: null });
+  expect((await request.get("/api/v1/payments/history")).status()).toBe(401);
+  expect((await request.post("/api/v1/payments/intents", { headers: { origin: "https://untrusted.example" }, data: {} })).status()).toBe(403);
+  expect((await request.get("/api/v1/payment-requests/" + "a".repeat(43))).status()).toBe(503);
+  await page.goto("/pay/" + "a".repeat(43));
+  await expect(page.getByRole("heading", { name: "Payment request unavailable" })).toBeVisible();
+});
+
+test("reviews an ADA payment and reports an explicit CIP-30 rejection without broadcasting", async ({ page }) => {
+  const { transactions } = await injectWallet(page, { rejectPayment: true });
+  await mockAuth(page);
+  const profile = { ...initialProfile, id: randomUUID() };
+  const recipient = { profileId: randomUUID(), destinationId: randomUUID(), handle: "receiver", displayName: "Receiver", address: alternate.address, version: 1 };
+  const funding = "Prove control of these fixture inputs";
+  const fee = 175_000;
+  const body = new Map<number, unknown>([[0, [[hex.decode(inputHash), 0]]],
+    [1, [[alternate.bytes, 2_000_000], [payment.bytes, 5_123_456 - fee - 2_000_000]]], [2, fee], [3, 110_000_000], [15, 0]]);
+  const unsigned = hex.encode(encode([body, new Map(), true, null]));
+  const hash = hex.encode(blake2b(encode(body), { dkLen: 32 }));
+  const endpoints: string[] = [];
+  const view = { type: "transfer", status: "awaiting_approval", sender: payment.address, recipient, asset: "lovelace", amount: "2000000",
+    expiresAt: new Date(Date.now() + 600_000).toISOString(), hash, fee: String(fee), outputLovelace: "2000000", minLovelace: "850000",
+    confirmations: 0, requiredConfirmations: 3 };
+  let id: string;
+  await page.route("**/api/v1/**", async (route) => {
+    const action = new URL(route.request().url()).pathname.replace("/api/v1/", "");
+    if (action === "me/profile") return route.fulfill({ json: { profile } });
+    if (action === "media/config") return route.fulfill({ json: { enabled: false } });
+    if (action === "payments/config") return route.fulfill({ json: { enabled: true } });
+    if (action === "onchain-profile/config") return route.fulfill({ json: { enabled: false, blueprintReady: false, providerReady: false, confirmations: null, metadataScriptAddress: null, metadataScriptHash: null } });
+    if (action === "onchain-profile") return route.fulfill({ json: { registration: null } });
+    if (action === "payments/history") return route.fulfill({ json: { items: [], requests: [] } });
+    if (action === "payments/destination") return route.fulfill({ json: { destination: null } });
+    if (action === "payments/destinations/receiver") return route.fulfill({ json: { recipient } });
+    endpoints.push(action);
+    if (action === "payments/intents") {
+      const data = route.request().postDataJSON();
+      expect(data).toMatchObject({ amount: "2000000", sender: payment.address, destinationId: recipient.destinationId });
+      id = data.id;
+      return route.fulfill({ json: { intent: { ...view, id, status: "created" }, message: funding } });
+    }
+    if (action.endsWith("/bind")) {
+      const payer = parseCardanoAddress(payment.address)!;
+      expect(verifyWalletSignature(route.request().postDataJSON().proof, funding, payer)).toBe(true);
+    }
+    if (action === `payments/intents/${id}` || /\/(approval|bind)$/.test(action)) return route.fulfill({ json: { intent: { ...view, id }, unsigned } });
+    return route.fulfill({ status: 404, json: {} });
+  });
+  await page.goto("/wallet");
+  await page.getByRole("main").getByRole("button", { name: "Connect wallet" }).click();
+  const connect = page.getByRole("dialog");
+  await connect.getByRole("button", { name: "Fixture Wallet" }).click();
+  await connect.getByRole("button", { name: "Sign in to Kalki" }).click();
+  await expect(connect).toBeHidden();
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  await expect(send).toBeEnabled();
+  await send.click();
+  const dialog = page.getByRole("dialog", { name: "Send" });
+  await dialog.getByLabel("Recipient username").fill("receiver");
+  await dialog.getByRole("button", { name: "Verify recipient" }).click();
+  await dialog.getByLabel("Amount in ADA").fill("2");
+  await dialog.getByRole("button", { name: "Review payment" }).click();
+  await expect(dialog.getByText("0.175 ADA", { exact: true })).toBeVisible();
+  await expect(dialog.getByText(alternate.address, { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "Confirm in wallet" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("wallet declined");
+  expect(transactions).toEqual(["signTx"]);
+  expect(endpoints.some((path) => /\/(reserve|submitted)$/.test(path))).toBe(false);
+});
+
 test("upgrades a device and reconciles signed engagement and private preferences", async ({ page }) => {
   const { transactions } = await injectWallet(page);
   await mockAuth(page);
@@ -573,7 +666,9 @@ test("upgrades a device and reconciles signed engagement and private preferences
     const pathname = new URL(route.request().url()).pathname.slice("/api/v1/".length);
     const method = route.request().method();
     if (pathname === "me/profile") return route.fulfill({ json: { profile: actor } });
-    if (pathname === "media/config") return route.fulfill({ json: { enabled: false } });
+    if (pathname === "media/config" || pathname === "payments/config") return route.fulfill({ json: { enabled: false } });
+    if (pathname === "onchain-profile/config") return route.fulfill({ json: { enabled: false, blueprintReady: false, providerReady: false, confirmations: null, metadataScriptAddress: null, metadataScriptHash: null } });
+    if (pathname === "onchain-profile") return route.fulfill({ json: { registration: null } });
     if (pathname === "profiles") return route.fulfill({ json: { items: [] } });
     if (pathname === "feed" || pathname === "feed/following") {
       const visible = !state.muted && !state.blocked && (pathname === "feed" || state.follows);
@@ -701,6 +796,7 @@ test("upgrades a device and reconciles signed engagement and private preferences
   await originalCard.getByRole("button", { name: "Save bookmark" }).click();
   await expect(originalCard.getByRole("button", { name: "Remove bookmark" })).toBeVisible();
   await nav.getByRole("link", { name: "Bookmarks", exact: true }).click();
+  await expect(main.getByRole("heading", { name: "Bookmarks", exact: true })).toBeVisible();
   await expect(main.getByText("Original graph fixture")).toBeVisible();
   await main.getByRole("button", { name: "Remove bookmark" }).click();
   await expect(main.getByRole("heading", { name: "No saved posts" })).toBeVisible();
@@ -753,4 +849,164 @@ test("private graph endpoints require a session and reject cross-origin writes",
     expect((await request.put("/api/v1/" + path, { headers: { origin: "https://elsewhere.example" } })).status()).toBe(403);
     expect((await request.delete("/api/v1/" + path, { headers: { origin: "http://127.0.0.1:3012" } })).status()).toBe(401);
   }
+});
+
+test("on-chain CIP-68 profile endpoints enforce authentication, origin, and fail closed without Preprod provider", async ({ request }) => {
+  const cfg = await request.get("/api/v1/onchain-profile/config");
+  expect(cfg.status()).toBe(200);
+  expect(await cfg.json()).toMatchObject({ enabled: false, providerReady: false });
+  expect((await request.get("/api/v1/onchain-profile")).status()).toBe(401);
+  expect((await request.post("/api/v1/onchain-profile/challenge", {
+    headers: { origin: "https://elsewhere.example" },
+    data: { action: "mint", ownerAddress: payment.address },
+  })).status()).toBe(403);
+  expect((await request.post("/api/v1/onchain-profile/mint", {
+    headers: { origin: "http://127.0.0.1:3012" },
+    data: {},
+  })).status()).toBe(401);
+  expect((await request.post("/api/v1/profiles/missing_user/identity", {
+    headers: { origin: "https://elsewhere.example" },
+    data: {},
+  })).status()).toBe(403);
+  const verifyRes = await request.post("/api/v1/profiles/missing_user/identity", {
+    headers: { origin: "http://127.0.0.1:3012" },
+    data: {},
+  });
+  expect(process.env.KALKI_EXPECT_NO_DB === "1" ? verifyRes.status() === 503 : [404, 503].includes(verifyRes.status())).toBe(true);
+});
+
+test("mints a CIP-68 profile NFT, reconciles confirmation, syncs on-chain metadata, and shows it on Wallet", async ({ page }) => {
+  const policyId = "aa".repeat(28);
+  const suffix = "11".repeat(28);
+  const refUnit = policyId + "000643b0" + suffix;
+  const userUnit = policyId + "000de140" + suffix;
+  const mintTxHash = "99".repeat(32);
+  const updateTxHash = "88".repeat(32);
+  const seedCoin = hex.encode(encode([[hex.decode("11".repeat(32)), 0], [payment.bytes, 20_000_000]]));
+  const collCoin = hex.encode(encode([[hex.decode("22".repeat(32)), 0], [payment.bytes, 5_000_000]]));
+  const nftCoin = hex.encode(encode([[hex.decode(mintTxHash), 1], [payment.bytes, [2_000_000,
+    new Map([[hex.decode(policyId), new Map([[hex.decode("000de140" + suffix), 1]])]])]]]));
+
+  const { transactions } = await injectWallet(page, {
+    utxos: [seedCoin, collCoin, nftCoin],
+    signTx: (tx) => payment.witness(tx.includes("aa") ? updateTxHash : mintTxHash),
+    submitTx: (tx) => (tx.includes("aa") ? updateTxHash : mintTxHash),
+  });
+  await mockAuth(page);
+  const now = new Date().toISOString();
+  const profile = { ...initialProfile, id: randomUUID(), handle: "cip68_builder", displayName: "CIP68 Builder", createdAt: now, updatedAt: now };
+  const challengeId = randomUUID();
+  const updateId = randomUUID();
+  let registration: Record<string, unknown> | null = null;
+  let updateState: Record<string, unknown> | null = null;
+
+  await page.route("**/api/v1/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname.slice("/api/v1/".length);
+    if (pathname === "me/profile") return route.fulfill({ json: { profile } });
+    if (pathname === "delegations") return route.fulfill({ json: { devices: [] } });
+    if (pathname === "media/config" || pathname === "payments/config") return route.fulfill({ json: { enabled: false } });
+    if (pathname === "profiles") return route.fulfill({ json: { items: [] } });
+    if (pathname === "onchain-profile/config") {
+      return route.fulfill({ json: {
+        enabled: true, blueprintReady: true, providerReady: true, confirmations: 3,
+        metadataScriptHash: "5eccd3805d883e678df10077067979507064412550691a2d453d4a45",
+        metadataScriptAddress: "addr_test1wp0ve5uqtkyrueud7yq8wpne09g8qezpy4gxjx3dg57553gvl32kr",
+      } });
+    }
+    if (pathname === "onchain-profile") return route.fulfill({ json: { registration } });
+    if (pathname === "onchain-profile/challenge") {
+      const { action } = route.request().postDataJSON();
+      return route.fulfill({ json: {
+        challenge: {
+          id: challengeId, action, message: `Authorize CIP-68 ${action} fixture`,
+          identityAddress: stake.address, ownerAddress: payment.address, expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        },
+      } });
+    }
+    if (pathname === "onchain-profile/mint") {
+      registration = {
+        id: randomUUID(), profileId: profile.id, networkScope: "preprod", policyId,
+        referenceAssetUnit: refUnit, userAssetUnit: userUnit,
+        metadataScriptHash: "5eccd3805d883e678df10077067979507064412550691a2d453d4a45",
+        metadataScriptAddress: "addr_test1wp0ve5uqtkyrueud7yq8wpne09g8qezpy4gxjx3dg57553gvl32kr",
+        seedTransactionHash: "11".repeat(32), seedOutputIndex: 0,
+        ownerAddress: payment.address, ownerPaymentCredential: payment.hash,
+        mintTransactionHash: mintTxHash, mintFee: "346103", lockedLovelace: "2732540", userOutputLovelace: "1142150",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(), metadataVersion: 1,
+        onchainMetadata: { name: profile.displayName, profileId: profile.id, username: profile.handle, url: "http://127.0.0.1:3012/u/" + profile.handle, metadataVersion: 1 },
+        status: "awaiting_approval", ownershipState: "pending", badgeVerified: false, stale: false, needsSync: false,
+        confirmations: 0, requiredConfirmations: 3, blockHeight: null, blockHash: null, verifiedAt: null, ownershipCheckedAt: null,
+        createdAt: now, pendingUpdate: null,
+      };
+      return route.fulfill({ json: { registration, unsigned: "8400" } });
+    }
+    if (pathname === "onchain-profile/mint/approval") return route.fulfill({ json: { registration, unsigned: "8400" } });
+    if (pathname === "onchain-profile/mint/reserve") {
+      registration = { ...registration!, status: "submission_uncertain" };
+      return route.fulfill({ json: { registration, signed: "8400" } });
+    }
+    if (pathname === "onchain-profile/mint/submitted") {
+      registration = { ...registration!, status: "pending" };
+      return route.fulfill({ json: { registration } });
+    }
+    if (pathname === "onchain-profile/reconcile") {
+      if (updateState) {
+        updateState = null;
+        registration = { ...registration!, metadataVersion: 2, needsSync: false, pendingUpdate: null, verifiedAt: now, ownershipCheckedAt: now };
+      } else {
+        registration = {
+          ...registration!, status: "confirmed", ownershipState: "verified", badgeVerified: true,
+          needsSync: true, confirmations: 3, blockHeight: 12345, verifiedAt: now, ownershipCheckedAt: now,
+        };
+      }
+      return route.fulfill({ json: { registration } });
+    }
+    if (pathname === "onchain-profile/updates") {
+      updateState = {
+        id: updateId, targetVersion: 2, ownerAddress: payment.address, txHash: updateTxHash,
+        fee: "373713", lockedLovelace: "2732540", expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        status: "awaiting_approval", confirmations: 0, requiredConfirmations: 3,
+        metadataSnapshot: { name: profile.displayName, profileId: profile.id, username: profile.handle, url: "http://127.0.0.1:3012/u/" + profile.handle, metadataVersion: 2 },
+      };
+      registration = { ...registration!, pendingUpdate: updateState };
+      return route.fulfill({ json: { registration, update: updateState, unsigned: "84aa" } });
+    }
+    if (pathname === `onchain-profile/updates/${updateId}/reserve`) {
+      updateState = { ...updateState!, status: "submission_uncertain" };
+      registration = { ...registration!, pendingUpdate: updateState };
+      return route.fulfill({ json: { registration, update: updateState, signed: "84aa" } });
+    }
+    if (pathname === `onchain-profile/updates/${updateId}/submitted`) {
+      updateState = { ...updateState!, status: "pending" };
+      registration = { ...registration!, pendingUpdate: updateState };
+      return route.fulfill({ json: { registration, update: updateState } });
+    }
+    return route.fulfill({ status: 404, json: {} });
+  });
+
+  await signInToProfile(page);
+  const section = page.getByRole("region", { name: "On-Chain Profile Identity (CIP-68)" });
+  await expect(section).toBeVisible();
+  await section.getByRole("button", { name: "Mint On-Chain Profile" }).click();
+  await expect(section.getByText("0.346103 ADA (346103 lovelace)")).toBeVisible();
+  await expect(section.getByText("2.73254 ADA (2732540 lovelace)")).toBeVisible();
+  await section.getByRole("button", { name: "Confirm mint in wallet" }).click();
+  await expect(section.getByText("Pending Preprod confirmation")).toBeVisible();
+  await section.getByRole("button", { name: "Refresh verification" }).click();
+  await expect(section.getByText("Verified on Cardano Preprod")).toBeVisible();
+
+  // Explicit Sync On-Chain Metadata flow
+  await section.getByRole("button", { name: /Sync On-Chain Metadata/ }).click();
+  await expect(section.getByText("On-chain metadata update · v2")).toBeVisible();
+  await section.getByRole("button", { name: "Confirm metadata update in wallet" }).click();
+  await section.getByRole("button", { name: "Refresh verification" }).click();
+  await expect(section.getByText(/Metadata v2/)).toBeVisible();
+
+  // Navigate to Wallet and verify Identity & Collectibles section displays the verified NFT pair
+  await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Wallet", exact: true }).click();
+  const walletIdentity = page.getByRole("region", { name: "Identity & Collectibles" });
+  await expect(walletIdentity.getByText("Verified CIP-68 Identity")).toBeVisible();
+  await expect(walletIdentity.getByRole("link", { name: policyId, exact: true })).toBeVisible();
+  await expect(walletIdentity.getByRole("link", { name: userUnit, exact: true })).toBeVisible();
+  expect(transactions).toEqual(["signTx", "submitTx", "signTx", "submitTx"]);
 });

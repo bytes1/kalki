@@ -29,6 +29,20 @@
       "when": 1797141716363,
       "tag": "0003_social_graph_and_engagement",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797144347542,
+      "tag": "0004_cardano_social_payments",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797158711718,
+      "tag": "0005_cip68_onchain_profiles",
+      "breakpoints": true
     }
   ]
 }
